@@ -9,6 +9,7 @@ export {
   readModelText,
   recoverStaleModel,
   recoverStaleModels,
+  renameModelAsideSync,
   STALE_SWAP_MS,
   tempPath,
   writeFileAtomicSync,

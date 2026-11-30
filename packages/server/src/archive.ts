@@ -209,15 +209,26 @@ export function importArchive(modelsRoot: string, data: Uint8Array, game?: strin
         writeFileSync(abs, value, { flag: "wx" });
       }
     }
-    try { mkdirSync(target); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new ArchiveError("destination already exists", 409);
-      throw error;
-    }
-    try { renameSync(staged, target); }
-    catch (error) {
-      try { rmdirSync(target); } catch { /* another writer used the destination; preserve its files */ }
-      throw error;
+    if (process.platform === "win32") {
+      // Windows refuses to rename onto an existing directory, even an empty
+      // one. Publish directly: the rename is atomic and cannot clobber a
+      // destination another writer created while we were extracting.
+      try { renameSync(staged, target); }
+      catch (error) {
+        if (lstatSync(target, { throwIfNoEntry: false })) throw new ArchiveError("destination already exists", 409);
+        throw error;
+      }
+    } else {
+      try { mkdirSync(target); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new ArchiveError("destination already exists", 409);
+        throw error;
+      }
+      try { renameSync(staged, target); }
+      catch (error) {
+        try { rmdirSync(target); } catch { /* another writer used the destination; preserve its files */ }
+        throw error;
+      }
     }
   } finally {
     rmSync(staged, { recursive: true, force: true });

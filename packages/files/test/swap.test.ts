@@ -1,28 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs";
 import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
-/**
- * Lets a test run a second writer at an exact point inside a swap: right after
- * the swap moves the current file aside (the window where the old
- * compare-then-rename lost writes). The hook fires once, then clears itself.
- */
-const hooks = vi.hoisted(() => ({ afterStage: null as null | ((staged: string) => void) }));
+/** Run a callback once after staging, when the swap starts its comparison. */
+const hooks = vi.hoisted(() => ({ beforeAsideRead: null as null | (() => void) }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
-    renameSync: (from: fs.PathLike, to: fs.PathLike) => {
-      actual.renameSync(from, to);
-      // The staging rename moves the model itself (not a temp file) aside.
-      if (hooks.afterStage && !String(from).includes(".tmp-")) {
-        const hook = hooks.afterStage;
-        hooks.afterStage = null;
-        hook(String(to));
+    readFileSync: ((path, options) => {
+      if (hooks.beforeAsideRead && typeof path === "string" && basename(path).includes(".aside-")) {
+        const hook = hooks.beforeAsideRead;
+        hooks.beforeAsideRead = null;
+        hook();
       }
-    },
+      return actual.readFileSync(path, options);
+    }) as typeof actual.readFileSync,
   };
 });
 
@@ -47,7 +41,7 @@ let target: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "mechflow-files-"));
   target = join(dir, "model.yaml");
-  hooks.afterStage = null;
+  hooks.beforeAsideRead = null;
 });
 
 afterEach(() => {
@@ -106,9 +100,9 @@ describe("compareAndSwapFileSync", () => {
     expect(readFileSync(target, "utf8")).toBe("forced");
   });
 
-  it("loses to a writer that lands after the compare, keeping its write", () => {
+  it("loses to a writer that lands while the base is staged, keeping its write", () => {
     writeFileSync(target, "base");
-    hooks.afterStage = () => otherWriter("mcp");
+    hooks.beforeAsideRead = () => otherWriter("mcp");
     const result = compareAndSwapFileSync(target, "browser", hashYaml("base"));
     expect(result).toEqual({ ok: false, hash: hashYaml("mcp"), current: "mcp" });
     expect(readFileSync(target, "utf8")).toBe("mcp");
@@ -117,7 +111,7 @@ describe("compareAndSwapFileSync", () => {
 
   it("keeps a newer write that lands while a stale file is being put back", () => {
     writeFileSync(target, "remote");
-    hooks.afterStage = () => otherWriter("newest");
+    hooks.beforeAsideRead = () => otherWriter("newest");
     const result = compareAndSwapFileSync(target, "mine", hashYaml("base"));
     expect(result).toMatchObject({ ok: false, current: "newest" });
     expect(readFileSync(target, "utf8")).toBe("newest");
@@ -127,7 +121,7 @@ describe("compareAndSwapFileSync", () => {
   it("lets exactly one of two conditional writers on the same base win", () => {
     writeFileSync(target, "base");
     let inner: ReturnType<typeof compareAndSwapFileSync> | undefined;
-    hooks.afterStage = () => {
+    hooks.beforeAsideRead = () => {
       inner = compareAndSwapFileSync(target, "second", hashYaml("base"));
     };
     const outer = compareAndSwapFileSync(target, "first", hashYaml("base"));
@@ -139,12 +133,10 @@ describe("compareAndSwapFileSync", () => {
     expectNoLeftovers();
   });
 
-  it.skipIf(process.getuid?.() === 0)("puts the model back when the swap fails after moving it aside", () => {
+  it("puts the model back when the swap fails after moving it aside", () => {
     writeFileSync(target, "base");
-    // Reading the staged file then fails, inside the swap's compare step.
-    hooks.afterStage = (staged) => fs.chmodSync(staged, 0o000);
-    expect(() => compareAndSwapFileSync(target, "next", hashYaml("base"))).toThrow(/EACCES/);
-    fs.chmodSync(target, 0o644);
+    hooks.beforeAsideRead = () => { throw new Error("injected staged read failure"); };
+    expect(() => compareAndSwapFileSync(target, "next", hashYaml("base"))).toThrow("injected staged read failure");
     expect(readFileSync(target, "utf8")).toBe("base");
     expectNoLeftovers();
   });
@@ -246,7 +238,9 @@ describe("readModelText", () => {
 
 describe("helpers", () => {
   it("names temp files the way the watcher ignores them", () => {
-    expect(tempPath(target)).toMatch(/\/\.model\.yaml\.tmp-\d+-[0-9a-f-]+$/);
+    const temp = tempPath(target);
+    expect(dirname(temp)).toBe(dir);
+    expect(basename(temp)).toMatch(/^\.model\.yaml\.tmp-\d+-[0-9a-f-]+$/);
   });
 
   it("matches If-Match values with quotes and case", () => {

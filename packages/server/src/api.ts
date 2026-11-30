@@ -25,6 +25,7 @@ import {
   hashesMatch,
   isModelFileSync,
   readModelText,
+  renameModelAsideSync,
 } from "@mechflow/files";
 
 /**
@@ -354,7 +355,7 @@ export function handleReport(
 /** Atomically remove the source pathname while retaining its inode for a safe decision. */
 export function stageModel(source: string): string {
   const staged = asidePath(source);
-  renameSync(source, staged);
+  renameModelAsideSync(source, staged);
   return staged;
 }
 

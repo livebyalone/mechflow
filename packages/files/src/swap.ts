@@ -1,7 +1,10 @@
 import {
+  closeSync,
+  constants,
   existsSync,
   linkSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -23,8 +26,8 @@ import { hashYaml, hashesMatch } from "./hash.js";
  * atomic `rename` (so no later writer can change what we compare), checks its
  * hash, and publishes with `link`, which fails rather than replacing a file
  * another writer created in the meantime. Either way at most one writer wins
- * and the loser sees a conflict. No lock files, so a crashed writer cannot
- * wedge the others; at worst it leaves a hidden temp file behind.
+ * and the loser sees a conflict. The Windows staging guard is deleted by the
+ * OS on close, so even a crashed writer cannot leave the guard held.
  *
  * The cost is a brief window where the model path does not exist. Readers use
  * {@link readModelText}, which retries through it, and the watcher debounces
@@ -65,7 +68,7 @@ export function compareAndSwapFileSync(
     if (expected === null) return publish(tmp, target, data);
 
     const staged = asidePath(target);
-    if (!retryOnMissing(() => renameSync(target, staged))) return conflict(target);
+    if (!retryOnMissing(() => renameModelAsideSync(target, staged))) return conflict(target);
     let keepStaged = false;
     try {
       if (!hashesMatch(hashYaml(readFileSync(staged, "utf8")), expected)) {
@@ -258,6 +261,40 @@ function processAlive(pid: number): boolean {
  */
 const MISSING_BACKOFF_MS = [1, 2, 4, 8, 16, 32, 64, 128, 256];
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
+
+// libuv's UV_FS_O_TEMPORARY (_O_TEMPORARY) maps to FILE_FLAG_DELETE_ON_CLOSE.
+// Node accepts this flag but does not expose it on fs.constants in Node 22.
+const WINDOWS_DELETE_ON_CLOSE = 0x0040;
+
+/** Move a model aside without another Mechflow writer taking the same inode. */
+export function renameModelAsideSync(source: string, staged: string): void {
+  if (process.platform !== "win32") {
+    renameSync(source, staged);
+    return;
+  }
+
+  // Two Windows renames of the same source to different paths can both
+  // report success. Serialize just those staging renames, with a per-model
+  // guard that disappears on close or process death. Reserve a temp name so
+  // watchers, recovery and export recognize it as unpublished swap state.
+  const guard = join(dirname(source), `.${basename(source)}.tmp-0-0`);
+  let fd: number;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fd = openSync(guard, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | WINDOWS_DELETE_ON_CLOSE);
+      break;
+    } catch (error) {
+      const delay = MISSING_BACKOFF_MS[attempt];
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || delay === undefined) throw error;
+      Atomics.wait(sleeper, 0, 0, delay);
+    }
+  }
+  try {
+    renameSync(source, staged);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /**
  * Run `op`, retrying with backoff while it fails with ENOENT (the file may be

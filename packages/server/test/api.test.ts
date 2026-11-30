@@ -141,8 +141,8 @@ describe("path helpers", () => {
   });
 
   it("resolves a normal relative path inside the root", () => {
-    const abs = resolveModelPath("/root/models", "sub/nested.yaml");
-    expect(abs).toBe(join("/root/models", "sub", "nested.yaml"));
+    const abs = resolveModelPath(modelsRoot, "sub/nested.yaml");
+    expect(abs).toBe(join(modelsRoot, "sub", "nested.yaml"));
   });
 
   it("lists models recursively and sorted", () => {
@@ -356,10 +356,15 @@ describe("POST /api/folders", () => {
 
   it("refuses to create a folder through a symlink that leaves the root", async () => {
     const outside = mkdtempSync(join(tmpdir(), "mechflow-outside-"));
-    symlinkSync(outside, join(modelsRoot, "escape"));
-    expect((await post({ path: "escape/inner" })).status).toBe(400);
-    expect(existsSync(join(outside, "inner"))).toBe(false);
-    rmSync(outside, { recursive: true, force: true });
+    const escape = join(modelsRoot, "escape");
+    try {
+      symlinkSync(outside, escape, process.platform === "win32" ? "junction" : "dir");
+      expect((await post({ path: "escape/inner" })).status).toBe(400);
+      expect(existsSync(join(outside, "inner"))).toBe(false);
+    } finally {
+      rmSync(escape, { force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
 

@@ -7,6 +7,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { Server, ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -291,12 +292,12 @@ let stop = false;
 process.stdin.on("end", () => (stop = true)).resume();
 process.stdout.write("ready\\n");
 let saved = 0;
-while (!stop) {
+for (let attempts = 1; !stop; attempts++) {
   const text = readModelText(target);
   const next = text.replace(/mcp=(\\d+)/, (_, n) => "mcp=" + (Number(n) + 1));
   if (compareAndSwapFileSync(target, next, hashYaml(text)).ok) saved++;
   // Yield so the stdin "end" event can be seen.
-  if (saved % 20 === 0) await new Promise((resolve) => setImmediate(resolve));
+  if (attempts % 20 === 0) await new Promise((resolve) => setImmediate(resolve));
 }
 process.stdout.write("saved=" + saved + "\\n");
 `;
@@ -317,7 +318,7 @@ describe("concurrent writers", () => {
   it("loses no write when the server and another process race on one model", async () => {
     const target = join(modelsRoot, "race.yaml");
     writeFileSync(target, counterModel(0, 0));
-    // The built package, as the server itself loads it.
+    // The child uses plain Node, so it needs the built package.
     const filesEntry = new URL("../node_modules/@mechflow/files/dist/index.js", import.meta.url).href;
     const other = spawn(process.execPath, [
       "--input-type=module", "-e", OTHER_WRITER, filesEntry, target,
@@ -326,13 +327,20 @@ describe("concurrent writers", () => {
     let otherErrors = "";
     other.stdout.on("data", (chunk) => (otherOut += chunk));
     other.stderr.on("data", (chunk) => (otherErrors += chunk));
-    const otherDone = new Promise<number | null>((resolve) => other.on("exit", resolve));
-    await new Promise((resolve) => other.stdout.once("data", resolve));
+    other.on("error", (error) => (otherErrors += error.message));
+    other.stdin.on("error", (error) => (otherErrors += error.message));
+    const otherDone = once(other, "close").then(([code]) => code as number | null);
 
     // The browser path through the real handlers, in a tight loop while the
     // other process writes continuously: GET, bump, PUT with If-Match.
     let webSaved = 0;
+    let otherCode: number | null;
     try {
+      const ready = await Promise.race([
+        once(other.stdout, "data", { signal: AbortSignal.timeout(5_000) }).then(([chunk]) => String(chunk)),
+        otherDone.then(() => { throw new Error(`writer exited before ready: ${otherErrors}`); }),
+      ]);
+      expect(ready).toBe("ready\n");
       for (let i = 0; i < 1500; i++) {
         const get = captureJson();
         handleGetModel(modelsRoot, "race.yaml", get.res);
@@ -346,9 +354,11 @@ describe("concurrent writers", () => {
       }
     } finally {
       other.stdin.end();
+      // Join even when the web writer throws, before the fixture is removed.
+      otherCode = await otherDone;
     }
 
-    expect(await otherDone, otherErrors).toBe(0);
+    expect(otherCode, otherErrors).toBe(0);
     const mcpSaved = Number(/saved=(\d+)/.exec(otherOut)?.[1]);
     expect(webSaved).toBeGreaterThan(0);
     expect(mcpSaved).toBeGreaterThan(0);
