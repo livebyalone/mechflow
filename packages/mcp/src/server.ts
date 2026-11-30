@@ -22,6 +22,7 @@ import {
   PatchOperation,
   PatchOperationSchema,
 } from "./patch.js";
+import { argumentObject } from "./argument-schema.js";
 import { registerAnalysisTools } from "./tools/analysis.js";
 import { registerSimulateTool } from "./tools/simulate.js";
 import { registerSearchTools } from "./tools/search.js";
@@ -82,7 +83,7 @@ export function createMcpServer(
       title: "List models",
       description:
         "List every *.yaml model file under the models root as a JSON array of paths relative to the root.",
-      inputSchema: {},
+      inputSchema: z.object({}),
     },
     async () => {
       try {
@@ -100,7 +101,7 @@ export function createMcpServer(
       title: "Read model",
       description:
         "Read a model file and return its YAML text plus a validation result. `path` is relative to the models root.",
-      inputSchema: { path: z.string().min(1) },
+      inputSchema: argumentObject({ path: z.string().min(1) }),
     },
     async ({ path: rel }) => {
       try {
@@ -125,7 +126,7 @@ export function createMcpServer(
         `Create or overwrite a model file from YAML. The YAML is validated with the core schema; ` +
         `invalid models are refused and not written. ` +
         `path is relative to the models root.\n\n${MODEL_FORMAT_DOC}`,
-      inputSchema: { path: z.string().min(1), yaml: z.string().min(1) },
+      inputSchema: argumentObject({ path: z.string().min(1), yaml: z.string().min(1) }),
     },
     async ({ path: rel, yaml }) => {
       try {
@@ -155,10 +156,10 @@ export function createMcpServer(
         `Removing a node also removes its edges. The whole model is re-validated before writing; ` +
         `invalid results are refused. The returned ` +
         "`serialized` field is the new YAML.\n\n" + MODEL_FORMAT_DOC,
-      inputSchema: {
+      inputSchema: argumentObject({
         path: z.string().min(1),
         operations: z.array(PatchOperationSchema),
-      },
+      }),
     },
     async ({ path: rel, operations }) => {
       try {
@@ -177,12 +178,12 @@ export function createMcpServer(
       description:
         "Record that two nodes deliberately do not interact, silencing the corresponding ghost-edge finding from " +
         "list_ghost_edges. Idempotent: recording the same pair again is a no-op. `path` is relative to the models root.",
-      inputSchema: {
+      inputSchema: argumentObject({
         path: z.string().min(1),
         a: z.string().min(1),
         b: z.string().min(1),
         reason: z.string().min(1),
-      },
+      }),
     },
     async ({ path: rel, a, b, reason }) => {
       try {
@@ -203,14 +204,14 @@ export function createMcpServer(
       description:
         "Add an interaction edge between two nodes, validate the result, and write it back. An edge id is generated " +
         "from the endpoints (`<from>_to_<to>`, bumped if taken). `path` is relative to the models root.",
-      inputSchema: {
+      inputSchema: argumentObject({
         path: z.string().min(1),
         from: z.string().min(1),
         to: z.string().min(1),
         label: z.string().min(1).optional(),
-        polarity: z.union([z.literal("+"), z.literal("-")]).optional(),
-        strength: z.union([z.literal("modifier"), z.literal("gate")]).optional(),
-      },
+        polarity: z.enum(["+", "-"]).optional(),
+        strength: z.enum(["modifier", "gate"]).optional(),
+      }),
     },
     async ({ path: rel, from, to, label, polarity, strength }) => {
       try {

@@ -127,6 +127,55 @@ describe("write_model", () => {
 });
 
 describe("patch_model", () => {
+  it("advertises typed update maps and open add payloads in tools/list", async () => {
+    const { tools } = await client.listTools();
+    const schema = tools.find((tool) => tool.name === "patch_model")?.inputSchema;
+    expect(schema).toMatchObject({
+      type: "object",
+      additionalProperties: false,
+      required: ["path", "operations"],
+      properties: {
+        path: { type: "string", minLength: 1 },
+        operations: {
+          type: "array",
+          items: {
+            anyOf: expect.arrayContaining([
+              expect.objectContaining({
+                required: ["op", "id", "node"],
+                properties: {
+                  op: { type: "string", const: "update_node" },
+                  id: { type: "string" },
+                  node: { type: "object", additionalProperties: {} },
+                },
+              }),
+              expect.objectContaining({
+                required: ["op"],
+                properties: { op: { type: "string", const: "add_node" }, node: {} },
+              }),
+            ]),
+          },
+        },
+      },
+    });
+  });
+
+  it("accepts a partial update map and validates the resulting model", async () => {
+    await callTool("write_model", { path: "model.yaml", yaml: VALID_YAML });
+    const updated = await callTool("patch_model", {
+      path: "model.yaml",
+      operations: [{ op: "update_node", id: "shop", node: { name: "New Shop", reads: [] } }],
+    });
+    expect(updated.isError).toBe(false);
+    expect(readFileSync(path.join(root, "model.yaml"), "utf8")).toContain("name: New Shop");
+
+    const invalid = await callTool("patch_model", {
+      path: "model.yaml",
+      operations: [{ op: "update_node", id: "shop", node: ["invalid"] }],
+    });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.text).toContain("Input validation error");
+  });
+
   it("applies operations, validates, and writes the serialized model", async () => {
     await callTool("write_model", { path: "model.yaml", yaml: VALID_YAML });
     const { text, isError } = await callTool("patch_model", {

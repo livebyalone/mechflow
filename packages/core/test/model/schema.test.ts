@@ -26,11 +26,29 @@ describe("validateModel", () => {
     if (r.ok) expect(r.model.name).toBe("M");
   });
 
-  it("rejects a missing required field with a path containing the field name", () => {
-    const r = validateModel(model({ name: undefined }));
-    expect(r.ok).toBe(false);
-    if (r.ok) throw new Error("expected failure");
-    expect(r.errors.some((e) => e.path.includes("name"))).toBe(true);
+  it("preserves optional fields and YAML-compatible numeric values", () => {
+    const r = validateModel(model({
+      noInteraction: undefined,
+      invariants: undefined,
+      ignored: "not part of the model",
+      nodes: [{ id: "p", kind: "pool", name: "P", start: 0, capacity: Infinity }],
+      edges: [{ id: "e", kind: "flow", from: "p", to: "p", delay: 2 ** 53 }],
+    }));
+    expect(r).toEqual({
+      ok: true,
+      model: {
+        ...base(),
+        nodes: [{ id: "p", kind: "pool", name: "P", start: 0, capacity: Infinity }],
+        edges: [{ id: "e", kind: "flow", from: "p", to: "p", delay: 2 ** 53 }],
+      },
+    });
+  });
+
+  it("reports a missing required field with its path", () => {
+    expect(validateModel(model({ name: undefined }))).toEqual({
+      ok: false,
+      errors: [{ path: "name", message: "Required" }],
+    });
   });
 
   it("rejects a missing version literal", () => {

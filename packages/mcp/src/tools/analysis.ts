@@ -10,6 +10,7 @@ import {
   type Model,
   type Report,
 } from "@mechflow/core";
+import { argumentInteger, argumentObject } from "../argument-schema.js";
 import { PathEscapeError, readModelFile, resolveWithin } from "../paths.js";
 
 /**
@@ -81,10 +82,10 @@ export function registerAnalysisTools(server: McpServer, modelsRoot: string): vo
       title: "Analyze model",
       description:
         "Run the full analysis over a model and return the combined report: summary counts per check, all findings, the interaction matrix, and ghost edges. `path` is relative to the models root. `checks` optionally restricts which checks run by id.",
-      inputSchema: {
+      inputSchema: argumentObject({
         path: z.string().min(1),
         checks: z.array(z.string()).optional(),
-      },
+      }),
     },
     async ({ path: rel, checks }) => {
       try {
@@ -103,11 +104,11 @@ export function registerAnalysisTools(server: McpServer, modelsRoot: string): vo
       title: "Trace effects",
       description:
         "Depth-bounded trace of a node's effects: outgoing flow/state/interaction edges and property links (a mechanic writing a property reaches every mechanic that reads it). Each node is recorded once at its shallowest depth with the cumulative polarity. `path` is relative to the models root; `node` must be an existing node id; `maxDepth` defaults to 3.",
-      inputSchema: {
+      inputSchema: argumentObject({
         path: z.string().min(1),
         node: z.string().min(1),
-        maxDepth: z.number().int().positive().optional(),
-      },
+        maxDepth: argumentInteger.positive().optional(),
+      }),
     },
     async ({ path: rel, node, maxDepth }) => {
       try {
@@ -129,7 +130,7 @@ export function registerAnalysisTools(server: McpServer, modelsRoot: string): vo
       title: "List ghost edges",
       description:
         "Return mechanic/entity pairs that appear related (shared properties or a shared neighbour) but have no interaction edge and no intentional-none record, sorted by relevance. `path` is relative to the models root.",
-      inputSchema: { path: z.string().min(1) },
+      inputSchema: argumentObject({ path: z.string().min(1) }),
     },
     async ({ path: rel }) => {
       try {
@@ -147,7 +148,7 @@ export function registerAnalysisTools(server: McpServer, modelsRoot: string): vo
       title: "Interaction matrix",
       description:
         "Return the interaction matrix over mechanic and entity nodes: the sorted node ids and every pair with an interaction edge or an intentional-none record. `path` is relative to the models root.",
-      inputSchema: { path: z.string().min(1) },
+      inputSchema: argumentObject({ path: z.string().min(1) }),
     },
     async ({ path: rel }) => {
       try {

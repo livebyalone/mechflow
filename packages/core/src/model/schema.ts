@@ -35,9 +35,16 @@ export const SubsystemSchema: z.ZodSchema<Subsystem> = z.object({
   tier: z.enum(["core", "support", "flavor"]),
 });
 
+// YAML supports infinite numbers, and model integers were not limited to safe integers.
+const modelNumber = z.custom<number>(
+  (value) => typeof value === "number" && !Number.isNaN(value),
+  { error: ({ input }) => input === undefined ? "Required" : "Expected number" },
+);
+const modelInteger = z.number().refine(Number.isInteger, { error: "Expected integer, received float" });
+
 export const PositionSchema: z.ZodSchema<Position> = z.object({
-  x: z.number(),
-  y: z.number(),
+  x: modelNumber,
+  y: modelNumber,
   pinned: z.boolean().optional(),
 });
 
@@ -51,8 +58,8 @@ export const PoolNodeSchema = z.object({
   name: z.string().min(1),
   subsystem: z.string().optional(),
   position: PositionSchema.optional(),
-  capacity: z.number().optional(),
-  start: z.number(),
+  capacity: modelNumber.optional(),
+  start: modelNumber,
   activation: ActivationSchema.optional(),
   act: z.enum(["pull", "push"]).optional(),
   flowMode: FlowModeSchema.optional(),
@@ -64,10 +71,10 @@ export const SourceNodeSchema = z.object({
   name: z.string().min(1),
   subsystem: z.string().optional(),
   position: PositionSchema.optional(),
-  rate: z.number(),
+  rate: modelNumber,
   activation: ActivationSchema.optional(),
-  act: z.literal("push", { errorMap: () => ({ message: "a source always pushes" }) }).optional(),
-  flowMode: z.literal("all", { errorMap: () => ({ message: "a source always moves its full rate" }) }).optional(),
+  act: z.literal("push", { error: "a source always pushes" }).optional(),
+  flowMode: z.literal("all", { error: "a source always moves its full rate" }).optional(),
 });
 
 export const DrainNodeSchema = z.object({
@@ -76,9 +83,9 @@ export const DrainNodeSchema = z.object({
   name: z.string().min(1),
   subsystem: z.string().optional(),
   position: PositionSchema.optional(),
-  rate: z.number(),
+  rate: modelNumber,
   activation: ActivationSchema.optional(),
-  act: z.literal("pull", { errorMap: () => ({ message: "a drain can only pull" }) }).optional(),
+  act: z.literal("pull", { error: "a drain can only pull" }).optional(),
   flowMode: FlowModeSchema.optional(),
 });
 
@@ -88,12 +95,12 @@ export const ConverterNodeSchema = z.object({
   name: z.string().min(1),
   subsystem: z.string().optional(),
   position: PositionSchema.optional(),
-  inputs: z.array(z.object({ resource: z.string().min(1), amount: z.number() })),
-  outputs: z.array(z.object({ resource: z.string().min(1), amount: z.number() })),
-  maxActivationsPerStep: z.number().int().optional(),
+  inputs: z.array(z.object({ resource: z.string().min(1), amount: modelNumber })),
+  outputs: z.array(z.object({ resource: z.string().min(1), amount: modelNumber })),
+  maxActivationsPerStep: modelInteger.optional(),
   activation: ActivationSchema.optional(),
-  act: z.literal("pull", { errorMap: () => ({ message: "a converter always pulls" }) }).optional(),
-  flowMode: z.literal("all", { errorMap: () => ({ message: "a converter always needs all its inputs" }) }).optional(),
+  act: z.literal("pull", { error: "a converter always pulls" }).optional(),
+  flowMode: z.literal("all", { error: "a converter always needs all its inputs" }).optional(),
 });
 
 export const GateNodeSchema = z.object({
@@ -155,7 +162,7 @@ export const EdgeSchema: z.ZodSchema<Edge> = z.object({
   strength: z.enum(["modifier", "gate", "trigger"]).optional(),
   rate: z.string().optional(),
   multiplier: z.string().optional(),
-  delay: z.number().int().min(0).optional(),
+  delay: modelInteger.min(0).optional(),
 });
 
 export const NoInteractionSchema = z.object({
@@ -179,9 +186,9 @@ export const EndConditionSchema: z.ZodSchema<EndCondition> = z.object({
 export const ParameterSchema: z.ZodSchema<Parameter> = z.object({
   id: z.string().min(1),
   description: z.string().min(1),
-  value: z.number(),
-  min: z.number(),
-  max: z.number(),
+  value: modelNumber,
+  min: modelNumber,
+  max: modelNumber,
   integer: z.boolean().optional(),
 });
 
@@ -197,7 +204,7 @@ export const StrategySchema: z.ZodSchema<Strategy> = z.object({
   id: z.string().min(1),
   description: z.string().min(1),
   intended: z.boolean().optional(),
-  actionsPerStep: z.number().int().min(1).optional(),
+  actionsPerStep: modelInteger.min(1).optional(),
   rules: z.array(z.object({ fire: z.string().min(1), when: z.string().min(1).optional() })),
 });
 
@@ -432,7 +439,10 @@ export const ModelSchema = ModelBaseSchema.superRefine((val, ctx) => {
 });
 
 export function validateModel(input: unknown): ValidateResult {
-  const result = ModelSchema.safeParse(input);
+  const result = ModelSchema.safeParse(input, {
+    // The editor displays this diagnostic verbatim for incomplete models.
+    error: (issue) => issue.code === "invalid_type" && issue.input === undefined ? "Required" : undefined,
+  });
   if (result.success) {
     return { ok: true, model: result.data as Model };
   }

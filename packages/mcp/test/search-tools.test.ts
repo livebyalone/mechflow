@@ -70,6 +70,18 @@ describe("search tools", () => {
     }
   });
 
+  it("advertises numeric override maps and bounded integer steps in tools/list", async () => {
+    const { tools } = await client.listTools();
+    expect(tools.find((tool) => tool.name === "optimize_player")?.inputSchema).toMatchObject({
+      required: ["path", "objective", "seed", "steps"],
+      properties: {
+        steps: { type: "integer", exclusiveMinimum: 0, maximum: 100_000 },
+        parameters: { type: "object", additionalProperties: { type: "number" } },
+        overrides: { type: "object", additionalProperties: { type: "number" } },
+      },
+    });
+  });
+
   it("sweep_boundaries finds the exploding army", async () => {
     const { body, isError } = await call("sweep_boundaries", {
       path: "boundary.yaml",

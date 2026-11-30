@@ -10,6 +10,7 @@ import {
   type Property,
   type Subsystem,
 } from "@mechflow/core";
+import { argumentObject, argumentRecord } from "./argument-schema.js";
 import { resolveWithin, updateModelFile } from "./paths.js";
 
 /**
@@ -47,15 +48,15 @@ export const PATCH_OP_NAMES = [
  * single source of truth for the model format.
  */
 export const PatchOperationSchema = z.union([
-  z.object({ op: z.literal("add_node"), node: z.any() }),
-  z.object({ op: z.literal("update_node"), id: z.string(), node: z.record(z.any()) }),
-  z.object({ op: z.literal("remove_node"), id: z.string() }),
-  z.object({ op: z.literal("add_edge"), edge: z.any() }),
-  z.object({ op: z.literal("update_edge"), id: z.string(), edge: z.record(z.any()) }),
-  z.object({ op: z.literal("remove_edge"), id: z.string() }),
-  z.object({ op: z.literal("add_property"), property: z.any() }),
-  z.object({ op: z.literal("add_subsystem"), subsystem: z.any() }),
-  z.object({ op: z.literal("add_no_interaction"), a: z.string().min(1), b: z.string().min(1), reason: z.string().min(1) }),
+  argumentObject({ op: z.literal("add_node"), node: z.any().optional() }),
+  argumentObject({ op: z.literal("update_node"), id: z.string(), node: argumentRecord(z.any()) }),
+  argumentObject({ op: z.literal("remove_node"), id: z.string() }),
+  argumentObject({ op: z.literal("add_edge"), edge: z.any().optional() }),
+  argumentObject({ op: z.literal("update_edge"), id: z.string(), edge: argumentRecord(z.any()) }),
+  argumentObject({ op: z.literal("remove_edge"), id: z.string() }),
+  argumentObject({ op: z.literal("add_property"), property: z.any().optional() }),
+  argumentObject({ op: z.literal("add_subsystem"), subsystem: z.any().optional() }),
+  argumentObject({ op: z.literal("add_no_interaction"), a: z.string().min(1), b: z.string().min(1), reason: z.string().min(1) }),
 ]);
 
 /** Thrown when an operation is structurally invalid (bad id, duplicate, etc). */
