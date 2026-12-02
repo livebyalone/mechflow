@@ -42,6 +42,10 @@ const modelNumber = z.custom<number>(
 );
 const modelInteger = z.number().refine(Number.isInteger, { error: "Expected integer, received float" });
 
+/** 库存以整单位计量；速率、坐标和寄存器不使用此数域。 */
+const isResourceAmount = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
+const resourceAmount = modelNumber.refine(isResourceAmount, "expected a non-negative safe integer");
+
 export const PositionSchema: z.ZodSchema<Position> = z.object({
   x: modelNumber,
   y: modelNumber,
@@ -58,11 +62,16 @@ export const PoolNodeSchema = z.object({
   name: z.string().min(1),
   subsystem: z.string().optional(),
   position: PositionSchema.optional(),
-  capacity: modelNumber.optional(),
-  start: modelNumber,
+  capacity: resourceAmount.optional(),
+  start: resourceAmount,
   activation: ActivationSchema.optional(),
   act: z.enum(["pull", "push"]).optional(),
   flowMode: FlowModeSchema.optional(),
+}).superRefine(({ start, capacity }, ctx) => {
+  // 单个值超域时优先显示本字段错误；这里仅校验两个合法库存值的关系。
+  if (capacity !== undefined && start > capacity && isResourceAmount(start) && isResourceAmount(capacity)) {
+    ctx.addIssue({ code: "custom", path: ["start"], message: "start must not exceed capacity" });
+  }
 });
 
 export const SourceNodeSchema = z.object({
@@ -95,8 +104,8 @@ export const ConverterNodeSchema = z.object({
   name: z.string().min(1),
   subsystem: z.string().optional(),
   position: PositionSchema.optional(),
-  inputs: z.array(z.object({ resource: z.string().min(1), amount: modelNumber })),
-  outputs: z.array(z.object({ resource: z.string().min(1), amount: modelNumber })),
+  inputs: z.array(z.object({ resource: z.string().min(1), amount: resourceAmount })),
+  outputs: z.array(z.object({ resource: z.string().min(1), amount: resourceAmount })),
   maxActivationsPerStep: modelInteger.optional(),
   activation: ActivationSchema.optional(),
   act: z.literal("pull", { error: "a converter always pulls" }).optional(),
@@ -236,13 +245,13 @@ export type ValidateResult =
   | { ok: true; model: Model }
   | { ok: false; errors: SchemaError[] };
 
-/** Report an id that repeats within one model list. */
+/** 收集单个定义集合的 ID；每个重复项指向其实际索引，不跨集合合并。 */
 function checkUnique(
   items: readonly { id: string }[],
   list: string,
   what: string,
   ctx: z.RefinementCtx,
-): void {
+): Set<string> {
   const seen = new Set<string>();
   for (const [i, item] of items.entries()) {
     if (seen.has(item.id)) {
@@ -250,6 +259,7 @@ function checkUnique(
     }
     seen.add(item.id);
   }
+  return seen;
 }
 
 /**
@@ -287,13 +297,12 @@ function validateFormula(
  * appended by `superRefine`.
  */
 export const ModelSchema = ModelBaseSchema.superRefine((val, ctx) => {
-  const ids = new Set<string>();
-  val.nodes.forEach((node, i) => {
-    if (ids.has(node.id)) {
-      ctx.addIssue({ code: "custom", path: ["nodes", i, "id"], message: `duplicate node id "${node.id}"` });
-    }
-    ids.add(node.id);
-  });
+  const ids = checkUnique(val.nodes, "nodes", "node", ctx);
+  checkUnique(val.edges, "edges", "edge", ctx);
+  checkUnique(val.properties, "properties", "property", ctx);
+  const subsystemIds = checkUnique(val.subsystems, "subsystems", "subsystem", ctx);
+  checkUnique(val.invariants, "invariants", "invariant", ctx);
+  checkUnique(val.endConditions ?? [], "endConditions", "end condition", ctx);
   for (const edge of val.edges) {
     if (!ids.has(edge.from)) {
       ctx.addIssue({
@@ -307,22 +316,6 @@ export const ModelSchema = ModelBaseSchema.superRefine((val, ctx) => {
         code: "custom",
         path: ["edges", 0, "to"],
         message: `edge "${edge.id}" references unknown node "${edge.to}"`,
-      });
-    }
-  }
-  const propertyIds = new Set(val.properties.map((p) => p.id));
-  for (const prop of val.properties) {
-    if (!propertyIds.has(prop.id)) {
-      ctx.addIssue({ code: "custom", path: ["properties", 0, "id"], message: `duplicate property id "${prop.id}"` });
-    }
-  }
-  const subsystemIds = new Set(val.subsystems.map((s) => s.id));
-  for (const s of val.subsystems) {
-    if (!subsystemIds.has(s.id)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["subsystems", 0, "id"],
-        message: `duplicate subsystem id "${s.id}"`,
       });
     }
   }
@@ -356,17 +349,6 @@ export const ModelSchema = ModelBaseSchema.superRefine((val, ctx) => {
         message: `edge "${edge.id}" has a delay but only flow edges can be delayed`,
       });
     }
-  }
-  const endConditionIds = new Set<string>();
-  for (const [i, end] of (val.endConditions ?? []).entries()) {
-    if (endConditionIds.has(end.id)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["endConditions", i, "id"],
-        message: `duplicate end condition id "${end.id}"`,
-      });
-    }
-    endConditionIds.add(end.id);
   }
   // Formulas may read nodes and parameters alike.
   const nodeIds = new Set(ids);

@@ -4,9 +4,9 @@
  * Bad models and options come back as errors, never as exceptions.
  */
 
-import { validateModel } from "../model/schema.js";
-import type { Model, Strategy } from "../model/types.js";
-import { createEngine, type Engine } from "./engine.js";
+import { PoolNodeSchema, validateModel } from "../model/schema.js";
+import type { Model, PoolNode, Strategy } from "../model/types.js";
+import { createEngine, FormulaEvaluationError, type Engine } from "./engine.js";
 import { createRng, type Rng } from "./rng.js";
 import type {
   InteractiveSchedule,
@@ -71,20 +71,31 @@ export function simulate(model: Model, options: RunOptions): SimulateResult {
 /** Prepare a run that advances one step per `step()` call. */
 export function createRun(model: Model, options: RunOptions): CreateRunResult {
   const errors = checkOptions(options);
-  const valid = validateModel(model);
-  if (!valid.ok) {
-    errors.push(...valid.errors.map(({ path, message }) => ({ path, message })));
+  try {
+    const valid = validateModel(model);
+    if (!valid.ok) {
+      errors.push(...valid.errors.map(({ path, message }) => ({ path, message })));
+      return { ok: false, errors };
+    }
+    const prepared = prepareModel(valid.model, options);
+    if (!prepared.ok) return { ok: false, errors: [...errors, ...prepared.errors] };
+    const created = createEngine(prepared.model, {
+      ...(options.interactive ? { interactive: options.interactive } : {}),
+      ...(prepared.strategy ? { strategy: prepared.strategy } : {}),
+    });
+    if (!created.ok) errors.push(...created.errors);
+    if (errors.length > 0 || !created.ok) return { ok: false, errors };
+    return { ok: true, run: new SteppedRun(valid.model, created.engine, options) };
+  } catch (error) {
+    // 第 0 步没有可用的 Trace；构造或求值失败通过既有错误通道返回。
+    if (error instanceof FormulaEvaluationError && error.path) {
+      errors.push({ path: error.path, message: error.message });
+    } else {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push({ path: "model", message: `could not initialize simulation: ${detail}` });
+    }
     return { ok: false, errors };
   }
-  const prepared = prepareModel(valid.model, options);
-  if (!prepared.ok) return { ok: false, errors: [...errors, ...prepared.errors] };
-  const created = createEngine(prepared.model, {
-    ...(options.interactive ? { interactive: options.interactive } : {}),
-    ...(prepared.strategy ? { strategy: prepared.strategy } : {}),
-  });
-  if (!created.ok) errors.push(...created.errors);
-  if (errors.length > 0 || !created.ok) return { ok: false, errors };
-  return { ok: true, run: new SteppedRun(valid.model, created.engine, options) };
 }
 
 /**
@@ -134,7 +145,9 @@ export function prepareModel(
   }
 
   const nodes = model.nodes.map((n) => ({ ...n }));
-  for (const [key, value] of Object.entries(options.overrides ?? {}).sort(([a], [b]) =>
+  const overrides = options.overrides ?? {};
+  const overriddenPools = new Set<PoolNode>();
+  for (const [key, value] of Object.entries(overrides).sort(([a], [b]) =>
     a < b ? -1 : a > b ? 1 : 0,
   )) {
     const path = `options.overrides.${key}`;
@@ -153,6 +166,19 @@ export function prepareModel(
       errors.push({ path, message: "an override must be a non-negative number" });
     } else {
       (node as unknown as Record<string, number>)[field!] = value;
+      if (node.kind === "pool") overriddenPools.add(node);
+    }
+  }
+
+  // 复用加载规则，一次检查最终的 start/capacity；不因覆盖的处理顺序拒绝合法组合。
+  for (const pool of overriddenPools) {
+    const checked = PoolNodeSchema.safeParse(pool);
+    if (checked.success) continue;
+    const key = `nodes.${pool.id}`;
+    for (const issue of checked.error.issues) {
+      const field = issue.path[0] === "capacity" || !Object.hasOwn(overrides, `${key}.start`)
+        ? "capacity" : "start";
+      errors.push({ path: `options.overrides.${key}.${field}`, message: issue.message });
     }
   }
 

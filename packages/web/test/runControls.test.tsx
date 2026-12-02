@@ -159,6 +159,17 @@ describe("run controls", () => {
     expect(screen.getByTestId("run-error").textContent).toContain("registers form a cycle");
   });
 
+  it("displays the step-0 formula path instead of starting a run", () => {
+    const broken: Model = {
+      ...model,
+      nodes: [...model.nodes, { id: "r", kind: "register", name: "R", formula: "dice(1,0)" }],
+    };
+    render(<GraphView model={broken} />);
+    fireEvent.click(screen.getByTestId("run-step-once"));
+    expect(screen.getByTestId("run-error").textContent).toContain('nodes.3.formula: register "r": dice');
+    expect(stepLabel()).toBe("Not started");
+  });
+
   it("shows how a run ended and stops stepping", () => {
     const ending: Model = {
       ...model,

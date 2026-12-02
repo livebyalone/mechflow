@@ -165,24 +165,56 @@ describe("model sidebar", () => {
       .every((call) => call.headers.has("if-match"))).toBe(true);
   });
 
-  it("validates YAML, saves valid edits, and opens invalid source files", async () => {
-    files.set("broken.yaml", "version: 1\nname: Broken\n");
+  it("validates a draft and saves valid YAML edits to a valid model", async () => {
+    const before = files.get("existing.yaml");
     render(<App />);
-    await screen.findByLabelText("broken.yaml");
-    fireEvent.click(screen.getByLabelText("broken.yaml"));
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
     await screen.findByTestId("open-model");
-    expect(screen.getByTestId("validation-errors")).toBeTruthy();
     fireEvent.click(screen.getByTestId("yaml-tab"));
-    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toContain("Broken");
     fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: "not: a model" } });
     fireEvent.click(screen.getByTestId("save-yaml"));
     await screen.findByTestId("yaml-errors");
-    expect(files.get("broken.yaml")).toContain("Broken");
+    expect(files.get("existing.yaml")).toBe(before);
     fireEvent.change(screen.getByTestId("yaml-source"),
-      { target: { value: serializeModelYaml({ ...initial, name: "Repaired" }) } });
+      { target: { value: serializeModelYaml({ ...initial, name: "Edited" }) } });
     fireEvent.click(screen.getByTestId("save-yaml"));
-    await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("Repaired"));
+    await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("Edited"));
     expect(screen.getByTestId("graph-empty")).toBeTruthy();
+  });
+
+  it("shows invalid v1 YAML and field diagnostics in a read-only view", async () => {
+    const yaml = "# legacy stock\n" + serializeModelYaml({
+      ...initial, nodes: [{ id: "p", name: "P", kind: "pool", start: 0.5 }],
+    });
+    files.set("legacy.yaml", yaml);
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("legacy.yaml"));
+    expect((await screen.findByTestId("validation-errors")).textContent).toContain("nodes.0.start");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const source = screen.getByTestId("yaml-source") as HTMLTextAreaElement;
+    expect(source.value).toBe(yaml);
+    expect(source.readOnly).toBe(true);
+    expect(screen.getByTestId("validation-errors").textContent).toContain("nodes.0.start");
+    expect(screen.queryByTestId("save-yaml")).toBeNull();
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+    expect(files.get("legacy.yaml")).toBe(yaml);
+  });
+
+  it("stops offering stale graph actions when a watched model becomes invalid", async () => {
+    files.set("existing.yaml", serializeModelYaml({
+      ...initial, nodes: [{ id: "p", name: "P", kind: "pool", start: 1 }],
+    }));
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("run-step-once");
+    const invalid = files.get("existing.yaml")!.replace("start: 1", "start: 0.5");
+    files.set("existing.yaml", invalid);
+    FakeWebSocket.instance.emit({ type: "model-changed", path: "existing.yaml", hash: "invalid" });
+    await screen.findByTestId("validation-errors");
+    expect(screen.queryByTestId("run-step-once")).toBeNull();
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+    expect(files.get("existing.yaml")).toBe(invalid);
   });
 
   it("preserves an edited YAML draft on a concurrent change until overwrite is chosen", async () => {

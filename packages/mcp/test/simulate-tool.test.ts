@@ -116,6 +116,22 @@ describe("simulate tool", () => {
     ]);
   });
 
+  it("returns a step-0 failure with the model formula path and no trace", async () => {
+    writeFileSync(path.join(root, "register.yaml"), `version: 1
+name: Bad register
+properties: []
+subsystems: []
+nodes: [{ id: r, kind: register, name: R, formula: "dice(1,0)" }]
+edges: []
+`);
+    const { body, isError } = await call({ path: "register.yaml", seed: 42, steps: 1 });
+    expect(isError).toBe(true);
+    expect(body).toEqual({
+      path: "register.yaml",
+      errors: [{ path: "nodes.0.formula", message: 'register "r": dice requires at least 1 side, got 0' }],
+    });
+  });
+
   it("reports a missing file and an invalid model cleanly", async () => {
     expect((await call({ path: "nope.yaml", seed: 1, steps: 1 })).isError).toBe(true);
     writeFileSync(path.join(root, "bad.yaml"), "version: 1\nname: ''\n");

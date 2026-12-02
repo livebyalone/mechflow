@@ -110,6 +110,19 @@ describe("read_model", () => {
     expect(Array.isArray(parsed.errors)).toBe(true);
     expect(parsed.errors.length).toBeGreaterThan(0);
   });
+
+  it("preserves the original YAML of a legacy model that is rejected for simulation and patching", async () => {
+    const yaml = VALID_YAML.replace("properties:\n", "properties:\n  - id: gold\n    kind: flag\n");
+    const ref = { path: "legacy.yaml" };
+    const target = path.join(root, ref.path);
+    writeFileSync(target, yaml);
+    const { text, isError } = await callTool("read_model", ref);
+    expect(isError).toBe(true);
+    expect(JSON.parse(text)).toMatchObject({ ...ref, yaml, valid: false, errors: [{ path: "properties.1.id" }] });
+    expect((await callTool("simulate", { ...ref, seed: 42, steps: 1 })).isError).toBe(true);
+    expect((await callTool("patch_model", { ...ref, operations: [] })).isError).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe(yaml);
+  });
 });
 
 describe("write_model", () => {

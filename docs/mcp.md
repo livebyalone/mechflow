@@ -71,7 +71,7 @@ needed.
 | Tool | One-liner |
 | --- | --- |
 | `list_models` | List every `*.yaml` model file under the models root as a JSON array of paths. |
-| `read_model` | Read a model file: return its YAML text plus a validation result. |
+| `read_model` | Read a model file: return its original YAML, plus the parsed model or diagnostics. Invalid files still return `valid: false` and `isError: true`. |
 | `write_model` | Create or overwrite a model file from YAML. Invalid models are refused. |
 | `patch_model` | Apply a list of structural operations to a model, re-validate, and write it back. |
 | `mark_no_interaction` | Record that two nodes deliberately do not interact, silencing the matching ghost-edge finding. Idempotent. |

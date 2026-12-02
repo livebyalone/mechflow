@@ -65,6 +65,8 @@ interface Converter {
 interface Register {
   id: string;
   formula: Expr;
+  /** 保留原模型索引；寄存器重排后仍可定位公式。 */
+  path: string;
 }
 
 /** A strategy, compiled (docs/search-design.md, "Strategies"). */
@@ -100,7 +102,7 @@ interface StateEdges {
 }
 
 export interface Engine {
-  /** The state at step 0. Registers are evaluated once, drawing from `rng`. */
+  /** The state at step 0. Register evaluation can throw; callers needing diagnostics use `createRun`. */
   initialState(rng: Rng): SimState;
   /**
    * Advance `state` by one step. `state` is left untouched. Throws if `input`
@@ -110,6 +112,13 @@ export interface Engine {
 }
 
 export type CreateEngineResult = { ok: true; engine: Engine } | { ok: false; errors: SimError[] };
+
+/** 在求值边界保留字段路径，不要求调用方从错误文案反推。 */
+export class FormulaEvaluationError extends Error {
+  constructor(message: string, readonly path: string | undefined, cause: unknown) {
+    super(message, { cause });
+  }
+}
 
 /** A group of driven edges, in the MM order the groups run in. */
 type GroupKey = "pull-all" | "pull-any" | "push-all" | "push-any";
@@ -133,6 +142,7 @@ function sortedRecord<T>(record: Record<string, T>): Record<string, T> {
   return out;
 }
 
+/** Compile a validated model; `createRun` provides validation and initialization as one operation. */
 export function createEngine(model: Model, options: EngineOptions = {}): CreateEngineResult {
   const errors: SimError[] = [];
   const parse = (text: string, path: string): Expr | null => {
@@ -212,10 +222,10 @@ export function createEngine(model: Model, options: EngineOptions = {}): CreateE
                 message: `converter "${node.id}" ${side.slice(0, -1)} "${resource}" is not a pool`,
               });
             }
-            if (!Number.isInteger(amount) || amount < 0) {
+            if (!Number.isSafeInteger(amount) || amount < 0) {
               errors.push({
                 path: `${path}.amount`,
-                message: `converter "${node.id}" amounts must be whole numbers of at least 0 to simulate`,
+                message: `converter "${node.id}" amounts must be non-negative safe integers to simulate`,
               });
             }
             converter[side].push({ pool: resource, amount });
@@ -231,8 +241,9 @@ export function createEngine(model: Model, options: EngineOptions = {}): CreateE
         break;
       }
       case "register": {
-        const formula = parse(node.formula, `nodes.${i}.formula`);
-        if (formula) registers.push({ id: node.id, formula });
+        const path = `nodes.${i}.formula`;
+        const formula = parse(node.formula, path);
+        if (formula) registers.push({ id: node.id, formula, path });
         break;
       }
       default:
@@ -1016,7 +1027,7 @@ class StepEngine implements Engine {
     const values: Record<string, number> = {};
     for (const register of this.registers) {
       const ctx = this.context(amounts, values, () => 0, rng);
-      values[register.id] = evaluateAt(register.formula, ctx, `register "${register.id}"`);
+      values[register.id] = evaluateAt(register.formula, ctx, `register "${register.id}"`, register.path);
     }
     return sortedRecord(values);
   }
@@ -1065,11 +1076,12 @@ function sanitize(
   return value;
 }
 
-function evaluateAt(expr: Expr, ctx: EvalContext, where: string): number {
+function evaluateAt(expr: Expr, ctx: EvalContext, where: string, path?: string): number {
   try {
     return evaluate(expr, ctx);
   } catch (error) {
-    throw new Error(`${where}: ${(error as Error).message}`);
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new FormulaEvaluationError(`${where}: ${detail}`, path, error);
   }
 }
 

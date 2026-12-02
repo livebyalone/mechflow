@@ -547,11 +547,14 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   };
   useEffect(() => setSelection({}), [path]);
   const editedModel = useEditorStore((s) => s.model);
-  const model = editedModel && useEditorStore.getState().path === path
+  // 服务端拒绝的原件只能查阅；同路径热更新后也不能用旧画布继续运行或保存。
+  const readOnly = loaded.model === null;
+  const model = !readOnly && editedModel && useEditorStore.getState().path === path
     ? editedModel
     : loaded.model;
   const showYaml = (): void => {
     if (tab === "yaml") return;
+    if (readOnly) { setTab("yaml"); return; }
     const source = useEditorStore.getState().dirty && model ? serializeModelYaml(model) : loaded.yaml ?? "";
     setYamlDraft(source);
     setYamlEntry(source);
@@ -652,6 +655,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   // Keyboard shortcuts for the editor: undo / redo / save. Ignored while typing
   // in a field so they do not hijack text input.
   useEffect(() => {
+    if (readOnly) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!(event.ctrlKey || event.metaKey)) return;
       const tag = (event.target as HTMLElement | null)?.tagName;
@@ -670,7 +674,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [readOnly]);
 
   // Simulation check findings (the active run and Monte Carlo batch) and
   // search findings join the static analysis findings in one list.
@@ -691,6 +695,18 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   );
 
   const validationErrors = loaded.errors ?? [];
+  const validationDetails = validationErrors.length > 0 && (
+    <section data-testid="validation-errors" className="alert" style={{ display: "block" }}>
+      <strong>Validation errors ({validationErrors.length})</strong>
+      <ul data-testid="validation-error-list" style={{ margin: "4px 0 0", paddingLeft: 20 }}>
+        {validationErrors.map((err, i) => (
+          <li key={i} data-testid="validation-error">
+            {typeof err === "string" ? err : `${err.path || "YAML"}: ${err.message}`}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
   const [dockTab, setDockTab] = useState<DockTab>("findings");
   // Collapsed to its tab strip at first, so the canvas gets the room; the
   // tabs still show the finding count.
@@ -736,45 +752,40 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
       {tab === "yaml" ? (
         <section data-testid="yaml-editor" className="yaml-view">
           <label htmlFor="yaml-source" className="muted">Model YAML</label>
-          <textarea id="yaml-source" data-testid="yaml-source" value={yamlDraft} spellCheck={false}
-            onChange={(event) => { setYamlDraft(event.target.value); setYamlErrors([]); setYamlConflict(false); }}
-            rows={24} />
-          {yamlConflict && <div role="alert" data-testid="yaml-conflict" className="alert">
+          {readOnly && <>
+            <p className="muted">Read only. Copy this YAML to a separate file to repair it.</p>
+            {validationDetails}
+          </>}
+          <textarea id="yaml-source" data-testid="yaml-source" value={readOnly ? loaded.yaml : yamlDraft}
+            readOnly={readOnly} spellCheck={false} rows={24}
+            onChange={readOnly ? undefined : (event) => {
+              setYamlDraft(event.target.value); setYamlErrors([]); setYamlConflict(false);
+            }} />
+          {!readOnly && yamlConflict && <div role="alert" data-testid="yaml-conflict" className="alert">
             This model changed on disk. Reload to take the remote version, or overwrite it with your YAML.
             <button type="button" onClick={() => { setTab("graph"); void useAppStore.getState().selectModel(path); }}>Reload</button>
             <button type="button" onClick={() => void overwriteYaml()} disabled={yamlSaving}>Overwrite</button>
           </div>}
-          {yamlErrors.length > 0 && <ul role="alert" data-testid="yaml-errors" className="alert" style={{ margin: 0, paddingLeft: 28, display: "block" }}>
+          {!readOnly && yamlErrors.length > 0 && <ul role="alert" data-testid="yaml-errors" className="alert" style={{ margin: 0, paddingLeft: 28, display: "block" }}>
             {yamlErrors.map((error, index) => <li key={index}>{error}</li>)}
           </ul>}
-          <div className="yaml-actions">
+          {!readOnly && <div className="yaml-actions">
             <button type="button" data-testid="save-yaml" className="btn-primary" onClick={() => void saveYaml()}
               disabled={yamlSaving}>Save YAML</button>
-          </div>
+          </div>}
         </section>
       ) : (
       <div className="editor">
         <div className="center">
-          {(graphConflict || validationErrors.length > 0) && <div className="banners">
-            {graphConflict && <div role="alert" data-testid="graph-conflict" className="alert">
+          {((!readOnly && graphConflict) || validationDetails) && <div className="banners">
+            {!readOnly && graphConflict && <div role="alert" data-testid="graph-conflict" className="alert">
               This model changed on disk while you have unsaved graph edits. Reload to take the
               remote version, or overwrite it with your edits.
               <button type="button" data-testid="graph-conflict-reload" onClick={reloadRemote}>Reload</button>
               <button type="button" data-testid="graph-conflict-overwrite"
                 onClick={() => void overwriteRemote()}>Overwrite</button>
             </div>}
-            {validationErrors.length > 0 && (
-              <section data-testid="validation-errors" className="alert" style={{ display: "block" }}>
-                <strong>Validation errors ({validationErrors.length})</strong>
-                <ul data-testid="validation-error-list" style={{ margin: "4px 0 0", paddingLeft: 20 }}>
-                  {validationErrors.map((err, i) => (
-                    <li key={i} data-testid="validation-error">
-                      {typeof err === "string" ? err : `${err.path || "YAML"}: ${err.message}`}
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
+            {validationDetails}
           </div>}
 
           <div className="canvas">

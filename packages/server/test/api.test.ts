@@ -192,6 +192,19 @@ describe("GET /api/models/<path>", () => {
     expect((json as { model: null }).model).toBeNull();
   });
 
+  it("reads legacy stock errors and the exact original YAML without rewriting it", async () => {
+    const path = "/api/models/legacy-stock.yaml";
+    const file = join(modelsRoot, "legacy-stock.yaml");
+    const yaml = ("# keep this comment\n" + VALID_MODEL.replace("start: 1", "start: 0.5"))
+      .replace(/\r?\n/g, "\r\n");
+    writeFileSync(file, yaml);
+    const { status, json } = await request("GET", path);
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ yaml, model: null, errors: [{ path: "nodes.0.start" }] });
+    expect((await request("PUT", path, yaml)).status).toBe(422);
+    expect(readFileSync(file, "utf8")).toBe(yaml);
+  });
+
   it("404s a missing model", async () => {
     const { status } = await request("GET", "/api/models/nope.yaml");
     expect(status).toBe(404);

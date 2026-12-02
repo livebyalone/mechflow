@@ -100,7 +100,7 @@ export function createMcpServer(
     {
       title: "Read model",
       description:
-        "Read a model file and return its YAML text plus a validation result. `path` is relative to the models root.",
+        "Read a model file and return its original YAML text and validation result, even if invalid. `path` is relative to the models root.",
       inputSchema: argumentObject({ path: z.string().min(1) }),
     },
     async ({ path: rel }) => {
@@ -109,7 +109,7 @@ export function createMcpServer(
         const text = readModelFile(abs);
         const result = parseModelYaml(text);
         if (!result.ok) {
-          return jsonResult({ path: rel, valid: false, errors: result.errors }, true);
+          return jsonResult({ path: rel, valid: false, yaml: text, errors: result.errors }, true);
         }
         return jsonResult({ path: rel, valid: true, yaml: text, model: result.model });
       } catch (err) {

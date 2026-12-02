@@ -34,8 +34,8 @@ reason. Choices the papers leave open, which mechflow has to settle, are marked
   the editor happened to store edges.
 - **Simultaneous.** Within a step, flows are computed from the state at the
   start of the step, not from the partly updated state.
-- **Backward compatible.** Every simulation field is optional. Milestone 1
-  models load and run unchanged, with the defaults below.
+- **Backward compatible.** Valid version 1 models keep their existing
+  meaning and defaults. There is no automatic file migration.
 
 ## Non-goals (for now)
 
@@ -47,6 +47,28 @@ reason. Choices the papers leave open, which mechflow has to settle, are marked
   with pools, conditions and triggers (SLE 2013, section 2.7).
 - Queues, colour-coded resources and artificial players. Players and
   strategies are covered by search (`docs/search-design.md`).
+
+## Model validation and compatibility
+
+- IDs are unique within each definition list (nodes, edges, properties,
+  subsystems, invariants, end conditions, parameters, objectives, strategies).
+  Node and parameter IDs also share the formula namespace. A duplicate is
+  reported at the later entry, e.g. `edges.1.id`; nothing is renamed for you.
+- Pool `start`, optional `capacity`, and converter input/output `amount` are
+  finite non-negative safe integers (0 to `Number.MAX_SAFE_INTEGER`). A pool
+  cannot start above its capacity; use an omitted capacity for no limit, not
+  `.inf`. When modelling an indivisible stock with a fractional unit of
+  account, choose a smaller integer unit. Fractional rates still use carry;
+  register values are not stocks. These are **input** checks, not a guarantee
+  that all sums during a run stay within the safe integer range.
+- The model version remains `1`. A file that fails validation, including one
+  with an unsupported version, is not loaded as an editable or runnable model.
+  The YAML view and read APIs retain the original text and diagnostics for
+  inspection or copying. Nothing is automatically rewritten. Repair a separate
+  copy; migration tooling and policy for explicit file operations are separate.
+- Successful model validation does not imply simulation readiness for a
+  particular set of options and seed. `createRun` and `simulate` also check the
+  effective inputs and try to initialize the run.
 
 ## State
 
@@ -258,9 +280,8 @@ comes it activates as many times as its inputs and its limit allow. It fails
 Outputs that do not fit when they arrive are a capacity loss.
 
 A converter's `inputs` and `outputs` name pools directly. Flow edges into or
-out of a converter carry nothing in a run. Amounts must be whole numbers of at
-least 0, and `maxActivationsPerStep` at least 1; otherwise the model cannot be
-simulated.
+out of a converter carry nothing in a run. Amounts must be non-negative safe
+integers, and `maxActivationsPerStep` must be at least 1.
 
 ## Gates
 
@@ -470,7 +491,9 @@ what the web charts plot and what the simulation-based checks read.
 `fire(nodeId)`, `state` and `trace` for stepping by hand, where `steps` is
 optional. A node fired with `fire` acts in the next `step()` only. Both
 validate the model and the options first and return problems as
-`{ ok: false, errors }`, never by throwing. `steps` must be a whole number from
+`{ ok: false, errors }`. If a register formula throws while initializing step
+0, both return an error at the original `nodes.<index>.formula` with the
+register ID and cause, and no run or trace. `steps` must be a whole number from
 1 to 100,000 and `seed` a safe integer. The trace holds the seed, the initial
 amounts and registers, one record per step, every invariant violation with
 its step, and `end`: the step count was reached, an end condition held (named),
@@ -502,7 +525,11 @@ These are errors before the run starts:
 - an unknown parameter, a value outside its `[min, max]`, or a fraction for an
   `integer` parameter;
 - an override path that is malformed or names a field the node does not have,
-  or a negative or non-finite override value.
+  or a negative or non-finite override value;
+- an overridden pool whose final `start` or `capacity` is not a safe integer,
+  or whose final `start` exceeds `capacity`. Both fields can be overridden
+  together; their final values are checked on the copy. Overrides cannot make
+  an invalid base model eligible to run.
 
 ## Simulation-based checks
 
