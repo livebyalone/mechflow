@@ -577,7 +577,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     setYamlErrors([]);
     setYamlConflict(false);
     try {
-      await saveModel(path, yamlDraft, yamlHash ?? undefined);
+      await saveModel(path, yamlDraft, yamlHash);
       setTab("graph");
       await useAppStore.getState().selectModel(path);
     } catch (error) {
@@ -587,14 +587,17 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
       } else setYamlErrors([error instanceof Error ? error.message : String(error)]);
     } finally { setYamlSaving(false); }
   };
-  const overwriteYaml = async (): Promise<void> => {
+  const reloadYaml = async (): Promise<void> => {
     setYamlSaving(true);
     try {
-      await saveModel(path, yamlDraft);
-      setTab("graph");
       await useAppStore.getState().selectModel(path);
-    } catch (error) {
-      setYamlErrors([error instanceof Error ? error.message : String(error)]);
+      const { selectedPath, loaded: latest, loadError } = useAppStore.getState();
+      if (selectedPath !== path || !latest || loadError) return;
+      // Reload discards the old draft (including any inherited graph edits),
+      // rather than attaching the newer hash to those edits.
+      if (latest.model && latest.hash !== null) useEditorStore.getState().load(path, latest.model, latest.hash);
+      setYamlConflict(false);
+      setTab("graph");
     } finally { setYamlSaving(false); }
   };
   // The selected finding's id is lifted here so both the panel (which sets it)
@@ -611,9 +614,11 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   //
   // A watch reload of this model while the graph has unsaved edits must not
   // replace them (AGENTS.md, model editing protocol): keep the local model and
-  // its If-Match hash, and offer Reload/Overwrite instead. A reload whose hash
-  // matches ours is our own save echoing back, so the local edits just stay.
+  // its If-Match hash, and offer Reload. A reload whose hash matches ours is
+  // our own save echoing back, so the local edits just stay.
   const [graphConflict, setGraphConflict] = useState<LoadedModel | null>(null);
+  const [graphSaveError, setGraphSaveError] = useState<string | null>(null);
+  useEffect(() => setGraphSaveError(null), [path]);
   useEffect(() => {
     if (!path || !loaded.model || yamlDirty) return;
     const editor = useEditorStore.getState();
@@ -627,21 +632,10 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     editor.load(path, loaded.model, loaded.hash as string);
   }, [path, loaded]);
   const reloadRemote = (): void => {
-    if (!graphConflict?.model) return;
-    useEditorStore.getState().load(path, graphConflict.model, graphConflict.hash as string);
+    if (!graphConflict?.model || graphConflict.hash === null) return;
+    useEditorStore.getState().load(path, graphConflict.model, graphConflict.hash);
     setGraphConflict(null);
-  };
-  const overwriteRemote = async (): Promise<void> => {
-    if (!graphConflict) return;
-    // Save against the remote hash, so a further remote change still 409s.
-    useEditorStore.setState({ hash: graphConflict.hash });
-    try {
-      await useEditorStore.getState().save();
-      setGraphConflict(null);
-    } catch (error) {
-      if (error instanceof ConflictError) await useAppStore.getState().reload();
-      else throw error;
-    }
+    setGraphSaveError(null);
   };
 
   // Arm the re-analysis sink once: after edits, the editor re-runs analyzeModel
@@ -665,7 +659,11 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
         const { path: openPath, model } = useEditorStore.getState();
         if (!openPath || !model) return;
         event.preventDefault();
-        void useEditorStore.getState().save();
+        setGraphSaveError(null);
+        void useEditorStore.getState().save().catch((error: unknown) => {
+          setGraphSaveError(error instanceof Error ? error.message : String(error));
+          if (error instanceof ConflictError) void useAppStore.getState().reload();
+        });
       } else if (key === "z") {
         event.preventDefault();
         if (event.shiftKey) useEditorStore.getState().redo();
@@ -762,9 +760,8 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
               setYamlDraft(event.target.value); setYamlErrors([]); setYamlConflict(false);
             }} />
           {!readOnly && yamlConflict && <div role="alert" data-testid="yaml-conflict" className="alert">
-            This model changed on disk. Reload to take the remote version, or overwrite it with your YAML.
-            <button type="button" onClick={() => { setTab("graph"); void useAppStore.getState().selectModel(path); }}>Reload</button>
-            <button type="button" onClick={() => void overwriteYaml()} disabled={yamlSaving}>Overwrite</button>
+            Save refused. Copy any edits you need before reloading; Reload discards the local draft.
+            <button type="button" onClick={() => void reloadYaml()} disabled={yamlSaving}>Reload</button>
           </div>}
           {!readOnly && yamlErrors.length > 0 && <ul role="alert" data-testid="yaml-errors" className="alert" style={{ margin: 0, paddingLeft: 28, display: "block" }}>
             {yamlErrors.map((error, index) => <li key={index}>{error}</li>)}
@@ -777,14 +774,12 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
       ) : (
       <div className="editor">
         <div className="center">
-          {((!readOnly && graphConflict) || validationDetails) && <div className="banners">
+          {((!readOnly && (graphConflict || graphSaveError)) || validationDetails) && <div className="banners">
             {!readOnly && graphConflict && <div role="alert" data-testid="graph-conflict" className="alert">
-              This model changed on disk while you have unsaved graph edits. Reload to take the
-              remote version, or overwrite it with your edits.
+              This model changed on disk. Reload discards the local graph edits so you can review the new version.
               <button type="button" data-testid="graph-conflict-reload" onClick={reloadRemote}>Reload</button>
-              <button type="button" data-testid="graph-conflict-overwrite"
-                onClick={() => void overwriteRemote()}>Overwrite</button>
             </div>}
+            {!readOnly && !graphConflict && graphSaveError && <p role="alert" className="alert">{graphSaveError}</p>}
             {validationDetails}
           </div>}
 

@@ -1,8 +1,8 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { zipSync, unzipSync } from "fflate";
 import { canonicalModelRoot, isModelFilename, isStaleSwapFile, modelPathId, parseSwapFileName, recoverStaleModel, resolveRootPath } from "@mechflow/files";
-import { folderPathId, resolveFolderPath } from "./paths.js";
+import { folderPathId, renameDirectoryIfVacant, resolveFolderPath } from "./paths.js";
 
 const MANIFEST = ".mechflow-archive.json";
 export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
@@ -206,27 +206,7 @@ export function importArchive(modelsRoot: string, data: Uint8Array, game?: strin
         writeFileSync(abs, value, { flag: "wx" });
       }
     }
-    if (process.platform === "win32") {
-      // Windows refuses to rename onto an existing directory, even an empty
-      // one. Publish directly: the rename is atomic and cannot clobber a
-      // destination another writer created while we were extracting.
-      try { renameSync(staged, target); }
-      catch (error) {
-        if (lstatSync(target, { throwIfNoEntry: false })) throw new ArchiveError("destination already exists", 409);
-        throw error;
-      }
-    } else {
-      try { mkdirSync(target); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new ArchiveError("destination already exists", 409);
-        throw error;
-      }
-      try { renameSync(staged, target); }
-      catch (error) {
-        try { rmdirSync(target); } catch { /* another writer used the destination; preserve its files */ }
-        throw error;
-      }
-    }
+    if (!renameDirectoryIfVacant(staged, target)) throw new ArchiveError("destination already exists", 409);
   } finally {
     rmSync(staged, { recursive: true, force: true });
   }

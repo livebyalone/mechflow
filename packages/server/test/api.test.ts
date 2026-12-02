@@ -14,16 +14,18 @@ import type { ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, PACKAGE } from "../src/index.js";
 import {
+  handleCreateFolder,
   handleDeleteModel,
   handleGetModel,
   handleListModels,
   handlePutModel,
+  handleRenameFolder,
   handleRenameModel,
   handleReport,
   restoreStaged,
   stageModel,
 } from "../src/api.js";
-import { listModelPaths, resolveModelPath } from "@mechflow/files";
+import { hashYaml, listModelPaths, resolveModelPath } from "@mechflow/files";
 
 const VALID_MODEL = `version: 1
 name: Test Model
@@ -294,7 +296,7 @@ describe("model management API", () => {
     expect(readFileSync(join(modelsRoot, "renamed.yaml"), "utf8")).toBe(VALID_MODEL);
 
     const staleDelete = await fetch(`${base}/api/models/renamed.yaml`, {
-      method: "DELETE", headers: { "if-match": "stale" },
+      method: "DELETE", headers: { "if-match": "0".repeat(40) },
     });
     expect(staleDelete.status).toBe(409);
     expect(existsSync(join(modelsRoot, "renamed.yaml"))).toBe(true);
@@ -305,15 +307,88 @@ describe("model management API", () => {
     expect(existsSync(join(modelsRoot, "renamed.yaml"))).toBe(false);
   });
 
+  it("requires the source version for move and delete and refuses stale operations", async () => {
+    const url = `${base}/api/models/valid.yaml`;
+    const move = (headers: Record<string, string> = {}) => fetch(`${url}/rename`, {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ path: "not-moved.yaml" }),
+    });
+    const remove = (headers?: Record<string, string>) => fetch(url, { method: "DELETE", headers });
+    const source = join(modelsRoot, "valid.yaml");
+    const before = readFileSync(source);
+    for (const mutate of [move, remove]) {
+      const missing = await mutate();
+      expect(missing.status).toBe(428);
+      expect(await missing.json()).toMatchObject({ code: "VERSION_REQUIRED" });
+      const wildcard = await mutate({ "if-match": "*" });
+      expect(wildcard.status).toBe(400);
+      expect(await wildcard.json()).toMatchObject({ code: "INVALID_VERSION" });
+      const stale = await mutate({ "if-match": "0".repeat(40) });
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: "VERSION_CONFLICT", yaml: before.toString("utf8") });
+    }
+    expect(readFileSync(source)).toEqual(before);
+    expect(existsSync(join(modelsRoot, "not-moved.yaml"))).toBe(false);
+  });
+
   it("rejects rename collisions, traversal, and invalid destinations", async () => {
-    const post = (path: string) => fetch(`${base}/api/models/valid.yaml/rename`, {
-      method: "POST", headers: { "content-type": "application/json" },
+    const url = `${base}/api/models/valid.yaml`;
+    const { hash } = await (await fetch(url)).json() as { hash: string };
+    const target = join(modelsRoot, "sub", "nested.yaml");
+    const before = readFileSync(target);
+    const post = (path: string) => fetch(`${url}/rename`, {
+      method: "POST", headers: { "content-type": "application/json", "if-match": hash },
       body: JSON.stringify({ path }),
     });
-    expect((await post("sub/nested.yaml")).status).toBe(409);
+    const collision = await post("sub/nested.yaml");
+    expect(collision.status).toBe(409);
+    expect(await collision.json()).toMatchObject({ code: "TARGET_EXISTS" });
     expect((await post("../escape.yaml")).status).toBe(400);
     expect((await post("bad.txt")).status).toBe(400);
+    expect(readFileSync(target)).toEqual(before);
     expect(existsSync(join(modelsRoot, "valid.yaml"))).toBe(true);
+  });
+
+  it.each(["create", "move"])("does not %s a folder onto a staged model name", (action) => {
+    const root = mkdtempSync(join(tmpdir(), "mechflow-folder-collision-"));
+    try {
+      const target = join(root, "occupied.yaml");
+      writeFileSync(target, VALID_MODEL);
+      const staged = stageModel(target);
+      const response = captureRes();
+      if (action === "create") handleCreateFolder(root, "occupied.yaml", response.res);
+      else {
+        mkdirSync(join(root, "origin"));
+        handleRenameFolder(root, "origin", "occupied.yaml", response.res);
+        expect(existsSync(join(root, "origin"))).toBe(true);
+      }
+      expect(response.getStatus()).toBe(409);
+      expect(JSON.parse(response.getBody())).toMatchObject({ code: "TARGET_EXISTS" });
+      expect(existsSync(target)).toBe(false);
+      expect(readFileSync(staged)).toEqual(Buffer.from(VALID_MODEL));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not move onto a temporarily staged destination", () => {
+    const source = join(modelsRoot, "move-source.yaml");
+    const destination = join(modelsRoot, "move-destination.yaml");
+    writeFileSync(source, VALID_MODEL);
+    writeFileSync(destination, "destination bytes\n");
+    const staged = stageModel(destination);
+    try {
+      const response = captureRes();
+      const hash = hashYaml(VALID_MODEL);
+      handleRenameModel(modelsRoot, "move-source.yaml", "move-destination.yaml", response.res, hash);
+      expect(response.getStatus()).toBe(409);
+      expect(JSON.parse(response.getBody())).toMatchObject({ code: "TARGET_EXISTS" });
+      expect(readFileSync(source)).toEqual(Buffer.from(VALID_MODEL));
+      expect(readFileSync(staged)).toEqual(Buffer.from("destination bytes\n"));
+      expect(existsSync(destination)).toBe(false);
+    } finally {
+      restoreStaged(destination, staged);
+    }
   });
 });
 

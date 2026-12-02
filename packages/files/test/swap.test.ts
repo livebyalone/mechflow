@@ -94,10 +94,41 @@ describe("compareAndSwapFileSync", () => {
     expectNoLeftovers();
   });
 
-  it("replaces unconditionally with expected undefined", () => {
-    writeFileSync(target, "anything");
-    expect(compareAndSwapFileSync(target, "forced").ok).toBe(true);
-    expect(readFileSync(target, "utf8")).toBe("forced");
+  it("does not create over a model that is temporarily staged for an update", () => {
+    writeFileSync(target, "original");
+    let create: ReturnType<typeof compareAndSwapFileSync> | undefined;
+    hooks.beforeAsideRead = () => { create = compareAndSwapFileSync(target, "new model", null); };
+    const update = compareAndSwapFileSync(target, "updated", hashYaml("original"));
+    expect(create?.ok).toBe(false);
+    expect(update.ok).toBe(true);
+    expect(readFileSync(target)).toEqual(Buffer.from("updated"));
+    expectNoLeftovers();
+  });
+
+  it("does not use a staged model name as a parent directory for a new model", () => {
+    writeFileSync(target, "original");
+    let create: ReturnType<typeof compareAndSwapFileSync> | undefined;
+    hooks.beforeAsideRead = () => {
+      create = compareAndSwapFileSync(join(target, "child.yaml"), "new model", null);
+    };
+    const update = compareAndSwapFileSync(target, "updated", hashYaml("original"));
+    expect(create?.ok).toBe(false);
+    expect(update.ok).toBe(true);
+    expect(readFileSync(target)).toEqual(Buffer.from("updated"));
+    expectNoLeftovers();
+  });
+
+  it("can create parent directories at genuinely vacant YAML names", () => {
+    const nested = join(dir, "nested.YML", "model.yaml");
+    expect(compareAndSwapFileSync(nested, "new", null).ok).toBe(true);
+    expect(readFileSync(nested)).toEqual(Buffer.from("new"));
+    expect(readdirSync(dir)).toEqual(["nested.YML"]);
+  });
+
+  it("does not create parents when the target of an update is missing", () => {
+    expect(compareAndSwapFileSync(join(dir, "missing", "model.yaml"), "next", hashYaml("base")))
+      .toEqual({ ok: false, hash: null, current: null });
+    expect(readdirSync(dir)).toEqual([]);
   });
 
   it("loses to a writer that lands while the base is staged, keeping its write", () => {
@@ -244,7 +275,10 @@ describe("helpers", () => {
   });
 
   it("matches If-Match values with quotes and case", () => {
-    expect(hashesMatch("abc", '"ABC"')).toBe(true);
-    expect(hashesMatch("abc", "")).toBe(false);
+    const hash = hashYaml("visible YAML");
+    expect(hashesMatch(hash, `"${hash.toUpperCase()}"`)).toBe(true);
+    for (const invalid of ["", "*", `W/"${hash}"`, `${hash}, ${hash}`]) {
+      expect(hashesMatch(hash, invalid)).toBe(false);
+    }
   });
 });

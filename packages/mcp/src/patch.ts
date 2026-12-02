@@ -190,19 +190,17 @@ export class ModelValidationError extends Error {
 /**
  * Read, patch, validate, and write a model on disk. Shared by `patch_model`
  * and the ghost-resolution tools so every write goes through the same
- * resolve → parse → apply → validate → serialize → write pipeline. The write
- * is a compare-and-swap ({@link updateModelFile}), so a concurrent save is
- * patched on top of rather than overwritten. Throws {@link PathEscapeError},
- * {@link ModelParseError}, {@link PatchError}, {@link ModelValidationError}, or
- * {@link ModelConflictError} so callers can shape the error response.
+ * resolve → check version → parse → apply → validate → serialize → write pipeline.
+ * A concurrent save is a conflict, not a new patch base.
  */
 export function applyPatchToFile(
   modelsRoot: string,
   rel: string,
   operations: readonly PatchOperation[],
-): { path: string; serialized: string } {
+  expectedHash: string | undefined,
+): { path: string; serialized: string; hash: string } {
   const abs = resolveWithin(modelsRoot, rel);
-  const serialized = updateModelFile(abs, rel, (text) => {
+  const written = updateModelFile(abs, expectedHash, (text) => {
     const parsed = parseModelYaml(text);
     if (!parsed.ok) throw new ModelParseError(rel, parsed.errors);
     const next = applyOperations(parsed.model, operations);
@@ -210,5 +208,5 @@ export function applyPatchToFile(
     if (!result.ok) throw new ModelValidationError(rel, result.errors);
     return serializeModelYaml(result.model);
   });
-  return { path: rel, serialized };
+  return { path: rel, ...written };
 }

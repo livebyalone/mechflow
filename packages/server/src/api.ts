@@ -1,9 +1,7 @@
 import {
   createReadStream,
   linkSync,
-  mkdirSync,
   readdirSync,
-  renameSync,
   rmdirSync,
   unlinkSync,
 } from "node:fs";
@@ -11,16 +9,21 @@ import { basename, dirname, extname, isAbsolute, join, relative, sep } from "nod
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { analyzeModel, parseModelYaml, serializeModelYaml, type Model } from "@mechflow/core";
-import { resolveFolderPath, resolveStaticPath } from "./paths.js";
+import { renameDirectoryIfVacant, resolveFolderPath, resolveStaticPath } from "./paths.js";
 import { ArchiveError, exportArchive, importArchive, MAX_ARCHIVE_BYTES } from "./archive.js";
 import {
   asidePath,
   compareAndSwapFileSync,
+  createDirectoryIfVacantSync,
+  ensureModelDirectorySync,
   hashYaml,
   hashesMatch,
   isModelFilename,
+  linkModelIfVacantSync,
   listModelPaths,
+  ModelBusyError,
   modelPathId,
+  normalizeModelHash,
   readModelText,
   renameModelAsideSync,
   resolveModelPath,
@@ -63,8 +66,30 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-function sendError(res: ServerResponse, status: number, message: string): void {
-  sendJson(res, status, { error: message });
+function sendError(res: ServerResponse, status: number, message: string, code?: string): void {
+  sendJson(res, status, { error: message, code });
+}
+
+function sendVersionConflict(res: ServerResponse, loaded: string, yaml: string | null, recoveryPath?: string | null): void {
+  sendJson(res, 409, {
+    code: "VERSION_CONFLICT", conflict: true, loaded, hash: yaml === null ? null : hashYaml(yaml), yaml, recoveryPath,
+  });
+}
+
+function invalidVersion(res: ServerResponse): void {
+  sendError(res, 400, "send either a concrete If-Match hash or (for PUT create) only If-None-Match: *", "INVALID_VERSION");
+}
+
+function requireSourceVersion(res: ServerResponse, ifMatch?: string, ifNoneMatch?: string): ifMatch is string {
+  if (ifNoneMatch !== undefined || (ifMatch !== undefined && normalizeModelHash(ifMatch) === null)) {
+    invalidVersion(res);
+    return false;
+  }
+  if (ifMatch === undefined) {
+    sendError(res, 428, "read the source model and send its hash in If-Match", "VERSION_REQUIRED");
+    return false;
+  }
+  return true;
 }
 
 /** Read the full request body as UTF-8 text. */
@@ -94,9 +119,10 @@ export function handleListModels(modelsRoot: string, res: ServerResponse): void 
 export function handleCreateFolder(modelsRoot: string, folderPath: string, res: ServerResponse): void {
   const entry = resolveFolderPath(modelsRoot, folderPath);
   if (!entry) return sendError(res, 400, "invalid folder path");
-  if (entry.kind === "file") return sendError(res, 409, "a file is in the way");
-  if (entry.kind === "directory") return sendError(res, 409, "folder already exists");
-  mkdirSync(entry.absolute, { recursive: true });
+  if (entry.kind === "file") return sendError(res, 409, "a file is in the way", "TARGET_EXISTS");
+  if (!ensureModelDirectorySync(dirname(entry.absolute)) || !createDirectoryIfVacantSync(entry.absolute)) {
+    return sendError(res, 409, "folder path already exists or is in use", "TARGET_EXISTS");
+  }
   sendJson(res, 201, { ok: true, path: entry.path });
 }
 
@@ -128,10 +154,11 @@ export function handleRenameFolder(modelsRoot: string, from: string, to: string,
   if (move === "" || (!isAbsolute(move) && move !== ".." && !move.startsWith(`..${sep}`))) {
     return sendError(res, 400, "a folder cannot move inside itself");
   }
-  if (target.kind !== "missing") return sendError(res, 409, "destination already exists");
+  if (target.kind !== "missing") return sendError(res, 409, "destination already exists", "TARGET_EXISTS");
   if (!folderTree(modelsRoot, source, false)) return sendError(res, 409, "folder contains unsupported entries");
-  if (!target.parentExists) mkdirSync(dirname(target.absolute), { recursive: true });
-  renameSync(source.absolute, target.absolute);
+  if (!ensureModelDirectorySync(dirname(target.absolute)) || !renameDirectoryIfVacant(source.absolute, target.absolute)) {
+    return sendError(res, 409, "destination already exists", "TARGET_EXISTS");
+  }
   sendJson(res, 200, { ok: true, path: target.path });
 }
 
@@ -141,7 +168,12 @@ export function handleDeleteFolder(modelsRoot: string, folderPath: string, res: 
   if (entry?.kind !== "directory") return sendError(res, 404, "folder not found");
   const directories = folderTree(modelsRoot, entry, true);
   if (!directories) return sendError(res, 409, "folder not empty");
-  for (const directory of directories.reverse()) rmdirSync(directory);
+  try {
+    for (const directory of directories.reverse()) rmdirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY") return sendError(res, 409, "folder not empty");
+    throw error;
+  }
   sendJson(res, 200, { ok: true });
 }
 
@@ -167,14 +199,8 @@ export function handleGetModel(
 }
 
 /**
- * Validate a PUT body with `parseModelYaml` and, when valid, write it
- * atomically. Invalid input is rejected with 422 and the validation error list.
- *
- * When `ifMatch` is provided (the hash the client loaded), a file that has
- * changed on disk since that hash is rejected with 409 and the current YAML so
- * the client can offer reload/overwrite instead of clobbering a remote edit.
- * The check and the write are one compare-and-swap ({@link compareAndSwapFileSync}),
- * so a write by another process (the MCP server) cannot slip in between.
+ * Validate the model before publishing. PUT is create-only unless the client
+ * supplies a concrete If-Match version to compare-and-swap.
  */
 export function handlePutModel(
   modelsRoot: string,
@@ -192,15 +218,16 @@ export function handlePutModel(
   if (!result.ok) {
     return sendJson(res, 422, { errors: result.errors });
   }
-  const swap = compareAndSwapFileSync(entry.absolute, body, ifNoneMatch === "*" ? null : ifMatch);
+  if ((ifMatch !== undefined && (ifNoneMatch !== undefined || normalizeModelHash(ifMatch) === null)) ||
+      (ifNoneMatch !== undefined && ifNoneMatch.trim() !== "*")) {
+    return invalidVersion(res);
+  }
+  const swap = compareAndSwapFileSync(entry.absolute, body, ifMatch ?? null);
   if (!swap.ok) {
-    if (ifNoneMatch === "*") return sendError(res, 409, "model already exists");
-    return sendJson(res, 409, {
-      conflict: true,
-      loaded: ifMatch,
-      hash: swap.hash,
-      yaml: swap.current,
-    });
+    if (ifMatch === undefined) {
+      return sendError(res, 409, "model path already exists or is in use; read before updating", "TARGET_EXISTS");
+    }
+    return sendVersionConflict(res, ifMatch, swap.current);
   }
   sendJson(res, 200, { ok: true, model: result.model, hash: swap.hash });
 }
@@ -212,6 +239,7 @@ export function handleRenameModel(
   destination: string,
   res: ServerResponse,
   ifMatch?: string,
+  ifNoneMatch?: string,
 ): void {
   const sourceEntry = resolveModelPath(modelsRoot, modelPath);
   if (!sourceEntry?.parentExists) return sendError(res, 404, "model not found");
@@ -220,51 +248,64 @@ export function handleRenameModel(
   if (!target) return sendError(res, 400, "invalid destination path");
   if (relative(source, target.absolute) === "") return sendError(res, 400, "destination matches source");
   if (!target.parentExists) return sendError(res, 400, "destination directory not found");
-  if (target.kind !== "missing") return sendError(res, 409, "destination already exists");
   const yaml = readModelText(source);
   if (yaml === null) return sendError(res, 404, "model not found");
-  if (ifMatch !== undefined && !hashesMatch(hashYaml(yaml), ifMatch)) {
-    return sendJson(res, 409, { conflict: true, hash: hashYaml(yaml), yaml });
-  }
-  const staged = stageModel(source);
-  const stagedYaml = readModelText(staged);
-  if (stagedYaml !== yaml) {
-    return sendJson(res, 409, { conflict: true, recoveryPath: restoreStaged(source, staged) });
-  }
+  if (!requireSourceVersion(res, ifMatch, ifNoneMatch)) return;
+  const hash = hashYaml(yaml);
+  if (!hashesMatch(hash, ifMatch)) return sendVersionConflict(res, ifMatch, yaml);
+  if (target.kind !== "missing") return sendError(res, 409, "destination already exists", "TARGET_EXISTS");
+  const staged = stageMatchedModel(source, yaml, ifMatch, res);
+  if (staged === null) return;
+  let moved: boolean;
   try {
-    linkSync(staged, target.absolute);
+    moved = linkModelIfVacantSync(staged, target.absolute);
   } catch (error) {
-    const recoveryPath = restoreStaged(source, staged);
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      return sendJson(res, 409, { error: "destination already exists", recoveryPath });
-    }
+    restoreStaged(source, staged);
     throw error;
   }
+  if (!moved) {
+    const recoveryPath = restoreStaged(source, staged);
+    return sendJson(res, 409, { code: "TARGET_EXISTS", error: "destination already exists or is in use", recoveryPath });
+  }
   unlinkSync(staged);
-  sendJson(res, 200, { ok: true, path: target.path, hash: hashYaml(yaml) });
+  sendJson(res, 200, { ok: true, path: target.path, hash });
 }
 
-/** Remove a model, checking the loaded hash when supplied. */
+/** Remove a model only if it matches the client's loaded version. */
 export function handleDeleteModel(
   modelsRoot: string,
   modelPath: string,
   res: ServerResponse,
   ifMatch?: string,
+  ifNoneMatch?: string,
 ): void {
   const entry = resolveModelPath(modelsRoot, modelPath);
   if (!entry?.parentExists) return sendError(res, 404, "model not found");
-  const abs = entry.absolute;
-  const yaml = readModelText(abs);
+  const source = entry.absolute;
+  const yaml = readModelText(source);
   if (yaml === null) return sendError(res, 404, "model not found");
-  if (ifMatch !== undefined && !hashesMatch(hashYaml(yaml), ifMatch)) {
-    return sendJson(res, 409, { conflict: true, hash: hashYaml(yaml), yaml });
-  }
-  const staged = stageModel(abs);
-  if (readModelText(staged) !== yaml) {
-    return sendJson(res, 409, { conflict: true, recoveryPath: restoreStaged(abs, staged) });
-  }
+  if (!requireSourceVersion(res, ifMatch, ifNoneMatch)) return;
+  if (!hashesMatch(hashYaml(yaml), ifMatch)) return sendVersionConflict(res, ifMatch, yaml);
+  const staged = stageMatchedModel(source, yaml, ifMatch, res);
+  if (staged === null) return;
   unlinkSync(staged);
   sendJson(res, 200, { ok: true });
+}
+
+/** Recheck the bytes after the rename so the source cannot change before commit. */
+function stageMatchedModel(source: string, yaml: string, ifMatch: string, res: ServerResponse): string | null {
+  let staged: string;
+  try {
+    staged = stageModel(source);
+  } catch (error) {
+    if (!(error instanceof ModelBusyError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    sendVersionConflict(res, ifMatch, readModelText(source));
+    return null;
+  }
+  if (readModelText(staged) === yaml) return staged;
+  const recoveryPath = restoreStaged(source, staged);
+  sendVersionConflict(res, ifMatch, readModelText(source), recoveryPath);
+  return null;
 }
 
 /** Analyze a model and return the combined report. */
@@ -457,7 +498,8 @@ export function createRequestHandler(
           }
           const destination = (payload as { path?: unknown } | null)?.path;
           if (typeof destination !== "string") return sendError(res, 400, "path required");
-          handleRenameModel(modelsRoot, base, destination, res, normalizeHeader(req.headers["if-match"]));
+          handleRenameModel(modelsRoot, base, destination, res,
+            normalizeHeader(req.headers["if-match"]), normalizeHeader(req.headers["if-none-match"]));
           return;
         }
         if (method === "GET" && rest.endsWith("/report")) {
@@ -479,7 +521,8 @@ export function createRequestHandler(
           return;
         }
         if (method === "DELETE") {
-          handleDeleteModel(modelsRoot, rest, res, normalizeHeader(req.headers["if-match"]));
+          handleDeleteModel(modelsRoot, rest, res,
+            normalizeHeader(req.headers["if-match"]), normalizeHeader(req.headers["if-none-match"]));
           return;
         }
         return sendError(res, 405, "method not allowed");

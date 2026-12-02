@@ -485,7 +485,7 @@ describe("watch reload with unsaved graph edits", () => {
     expect(screen.queryByTestId("graph-conflict")).toBeNull();
   });
 
-  it("Overwrite saves the local edits against the remote hash", async () => {
+  it("uses the original graph hash and requires reload before a new edit is saved", async () => {
     await editThenRemoteChange("dag-hash-2");
     const puts: { ifMatch?: string; body: string }[] = [];
     const get = currentFetch.getMockImplementation()!;
@@ -493,16 +493,24 @@ describe("watch reload with unsaved graph edits", () => {
       if (init?.method !== "PUT") return get(url, init);
       const headers = init.headers as Record<string, string>;
       puts.push({ ifMatch: headers["if-match"], body: String(init.body) });
+      if (headers["if-match"] !== "dag-hash-2") {
+        return Promise.resolve(new Response(JSON.stringify({
+          conflict: true, loaded: headers["if-match"], hash: "dag-hash-2", yaml: "name: Remote",
+        }), { status: 409 }));
+      }
       return Promise.resolve(ok({ hash: "dag-hash-3" }));
     });
-
-    await act(async () => fireEvent.click(screen.getByTestId("graph-conflict-overwrite")));
-    expect(puts).toHaveLength(1);
-    expect(puts[0]!.ifMatch).toBe("dag-hash-2");
-    expect(puts[0]!.body).toContain("Edited");
-    expect(useEditorStore.getState().hash).toBe("dag-hash-3");
-    expect(useEditorStore.getState().dirty).toBe(false);
-    expect(screen.queryByTestId("graph-conflict")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Overwrite" })).toBeNull();
+    await act(async () => fireEvent.keyDown(document.body, { key: "s", ctrlKey: true }));
+    expect(puts.map(({ ifMatch }) => ifMatch)).toEqual(["dag-hash-1"]);
+    expect(useEditorStore.getState()).toMatchObject({ hash: "dag-hash-1", dirty: true });
+    await act(async () => fireEvent.click(screen.getByTestId("graph-conflict-reload")));
+    await act(async () => useEditorStore.getState().updateNode("n1", { name: "Reapplied" }));
+    await act(async () => fireEvent.keyDown(document.body, { key: "s", ctrlKey: true }));
+    expect(puts.map(({ ifMatch }) => ifMatch)).toEqual(["dag-hash-1", "dag-hash-2"]);
+    expect(puts[1]!.body).toContain("Reapplied");
+    expect(puts[1]!.body).not.toContain("Edited");
+    expect(useEditorStore.getState()).toMatchObject({ hash: "dag-hash-3", dirty: false });
   });
 
   it("keeps local edits without a banner when the change is our own save", async () => {

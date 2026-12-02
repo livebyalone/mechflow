@@ -142,6 +142,7 @@ describe("PUT with If-Match", () => {
       loaded: string;
     };
     expect(conflict).toBe(true);
+    expect(put.json).toMatchObject({ code: "VERSION_CONFLICT" });
     expect(loaded).toBe(staleHash);
     expect(currentHash).not.toBe(staleHash);
     // The current YAML is returned so the editor can offer reload.
@@ -150,10 +151,28 @@ describe("PUT with If-Match", () => {
     expect(readFileSync(join(modelsRoot, "m.yaml"), "utf8")).toBe(MODEL_V1);
   });
 
-  it("still writes when no If-Match header is sent", async () => {
-    const put = await request("PUT", "/api/models/noifmatch.yaml", MODEL_V2);
-    expect(put.status).toBe(200);
-    expect(readFileSync(join(modelsRoot, "noifmatch.yaml"), "utf8")).toBe(MODEL_V2);
+  it("treats a PUT with no conditions as create-only", async () => {
+    const target = join(modelsRoot, "noifmatch.yaml");
+    expect((await request("PUT", "/api/models/noifmatch.yaml", MODEL_V2)).status).toBe(200);
+    const second = await request("PUT", "/api/models/noifmatch.yaml", MODEL_V1);
+    expect(second).toMatchObject({ status: 409, json: { code: "TARGET_EXISTS" } });
+    expect(readFileSync(target)).toEqual(Buffer.from(MODEL_V2));
+  });
+
+  it("rejects wildcard, malformed or ambiguous write conditions without changing files", async () => {
+    const target = join(modelsRoot, "m.yaml");
+    writeFileSync(target, MODEL_V1);
+    const { hash } = (await request("GET", "/api/models/m.yaml")).json as { hash: string };
+    const headers: Record<string, string>[] = [
+      { "if-match": "*" }, { "if-match": "" }, { "if-match": `W/"${hash}"` },
+      { "if-match": `${hash}, ${hash}` }, { "if-none-match": hash },
+      { "if-match": hash, "if-none-match": "*" },
+    ];
+    for (const condition of headers) {
+      expect(await request("PUT", "/api/models/m.yaml", MODEL_V2, condition))
+        .toMatchObject({ status: 400, json: { code: "INVALID_VERSION" } });
+    }
+    expect(readFileSync(target)).toEqual(Buffer.from(MODEL_V1));
   });
 
   it("matches an If-Match value wrapped in quotes", async () => {

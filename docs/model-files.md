@@ -29,7 +29,6 @@ lists no models and is not created by a model write.
 
 HTTP hides disallowed read paths behind “model not found” and refuses invalid
 write paths. MCP returns a tool error without exposing the filesystem path.
-Overwrite and version-conflict behavior are unchanged in this batch.
 
 This policy is for a local project, not a filesystem sandbox. Keep the root and
 its ancestors under trusted OS permissions and do not put unexpected mounts
@@ -37,3 +36,53 @@ under it. The checks are not a guarantee against other OS users concurrently
 replacing directories, nor do they replace authentication or restrict the
 server process's OS privileges. Do not expose the unauthenticated service to
 untrusted clients.
+
+## Conditional writes
+
+`GET /api/models/<path>` and MCP `read_model` return the same `hash`: SHA-1 of
+the original UTF-8 YAML text, even if the model fails validation. Successful
+model writes return the new `hash`. Use the hash of the version you reviewed,
+not a hash fetched silently after a conflict.
+
+| HTTP write | Preconditions | Refusal |
+| --- | --- | --- |
+| `PUT /api/models/<path>` without `If-Match` | Create only. The target must not exist. `If-None-Match: *` is optional and makes the intent explicit. | `409 TARGET_EXISTS` if occupied, including during an in-flight swap. |
+| `PUT /api/models/<path>` with `If-Match` | Update only if the current file matches that hash. | `409 VERSION_CONFLICT` if stale or missing; does not recreate a deleted model. |
+| `POST /api/models/<path>/rename` with `{ path: destination }` | Current source hash in `If-Match`; an existing destination parent; a vacant destination. | `428 VERSION_REQUIRED`, `409 VERSION_CONFLICT`, or `409 TARGET_EXISTS`. Missing source: `404`. |
+| `DELETE /api/models/<path>` | Current hash in `If-Match`. | `428 VERSION_REQUIRED` or `409 VERSION_CONFLICT`. Missing source: `404`. |
+| `POST /api/folders`, `/api/folders/rename`, `/api/folders/delete` | No directory version. Create or move only to a new folder name. Move an allowed tree; delete only a tree with no files. | `409` for an occupied destination, unsupported move entries, or a nonempty delete. Missing move/delete source: `404`. |
+| `POST /api/archive` | No version. Import into a new directory only; no merge or overwrite. | `409` for an occupied destination. |
+
+`If-Match` accepts one 40-digit hexadecimal hash (optionally quoted,
+case-insensitive). An empty value, wildcard, weak tag or list is not a hash.
+On model write routes, sending both conditional headers or using
+`If-None-Match` other than `*` on PUT creation returns `400 INVALID_VERSION`.
+The rename and delete routes accept only `If-Match`.
+Model PUT still validates YAML or `application/json` with `{ model }` before
+writing. Invalid model input returns `422`; malformed JSON returns `400`.
+A version conflict returns `{ code: "VERSION_CONFLICT", conflict: true, loaded,
+hash, yaml }`; `hash` and `yaml` may be `null` if the current file is absent.
+Other write errors include `error` and may include a `code`. HTTP has no
+model PATCH endpoint.
+
+MCP `write_model` is create-only without `expectedHash`; passing it requires
+a matching existing file. `patch_model`, `mark_no_interaction` and
+`add_interaction` require `expectedHash`. A patch is computed on that version
+only and is not replayed on a newer file. See [MCP editing tools](mcp.md#editing-models).
+There are no MCP move, delete, folder, or archive tools.
+
+There is no legacy compatibility or force-overwrite mode. Older callers can
+still read and create new files, but must pass a version to edit existing
+ones. Do not use an older server or MCP process with unconditional writes
+on the same root. The Web editor keeps the old base on conflict; copy any
+needed local edits, reload the file, and review and reapply changes before
+saving.
+
+Model writes use compare-and-swap and no-replace publication. Exclusive
+creation and moves share a short per-name guard with swap staging, including
+when creating a directory at a model-shaped name. Stale-aside recovery
+still restores committed bytes. On Windows the guard is removed on process
+exit; on POSIX an abrupt process exit during the guard may leave a private
+`.tmp-0-0` entry and block further writes to that name. Investigate such an
+entry offline with all project writers stopped. Directory management assumes
+one local HTTP server and the same trusted roots described above.

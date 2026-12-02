@@ -69,24 +69,18 @@ describe("saveModel", () => {
     ) as unknown as typeof fetch;
     const typed = fetchImpl as ReturnType<typeof fakeFetch>;
 
-    const result = await saveModel("m.yaml", "name: X", undefined, fetchImpl);
+    const result = await saveModel("m.yaml", "name: X", "abc123", fetchImpl);
     expect(result).toEqual({ ok: true, model: { name: "X" }, hash: "def456" });
     expect(typed.calls[0]).toMatchObject({
       url: "/api/models/m.yaml",
-      init: { method: "PUT", headers: { "content-type": "text/plain" } },
+      init: { method: "PUT", headers: { "content-type": "text/plain", "if-match": "abc123" } },
     });
-    // No If-Match header when no hash was provided.
-    expect((typed.calls[0].init.headers as Record<string, string>)["if-match"]).toBeUndefined();
   });
 
-  it("sends the If-Match header when a hash is provided", async () => {
-    const fetchImpl = fakeFetch(
-      fakeResponse(200, { ok: true, model: {}, hash: "ghi789" }),
-    ) as unknown as typeof fetch;
-    const typed = fetchImpl as ReturnType<typeof fakeFetch>;
-
-    await saveModel("m.yaml", "name: Y", "abc123", fetchImpl);
-    expect((typed.calls[0].init.headers as Record<string, string>)["if-match"]).toBe("abc123");
+  it("requires a loaded version and sends no request without one", async () => {
+    const fetchImpl = fakeFetch(fakeResponse(200, { ok: true, hash: "new" })) as ReturnType<typeof fakeFetch>;
+    await expect(saveModel("m.yaml", "name: Y", null, fetchImpl)).rejects.toThrow(/reload/i);
+    expect(fetchImpl.calls).toEqual([]);
   });
 
   it("throws ConflictError with the remote yaml on a 409", async () => {

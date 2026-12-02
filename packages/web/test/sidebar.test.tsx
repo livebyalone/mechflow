@@ -217,7 +217,7 @@ describe("model sidebar", () => {
     expect(files.get("existing.yaml")).toBe(invalid);
   });
 
-  it("preserves an edited YAML draft on a concurrent change until overwrite is chosen", async () => {
+  it("preserves the rejected YAML draft until a reload and a new edit", async () => {
     render(<App />);
     await screen.findByLabelText("existing.yaml");
     fireEvent.click(screen.getByLabelText("existing.yaml"));
@@ -233,8 +233,22 @@ describe("model sidebar", () => {
     await screen.findByTestId("yaml-conflict");
     expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
     expect(files.get("existing.yaml")).toContain("Remote change");
-    fireEvent.click(screen.getByText("Overwrite"));
-    await waitFor(() => expect(files.get("existing.yaml")).toBe(draft));
+    expect(screen.queryByRole("button", { name: "Overwrite" })).toBeNull();
+    const afterConflict = calls.filter((call) => call.method === "PUT");
+    expect(afterConflict).toHaveLength(1);
+    expect(afterConflict[0]!.headers.has("if-match")).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.queryByTestId("yaml-conflict")).toBeNull());
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toContain("Remote change");
+    const next = serializeModelYaml({ ...initial, name: "Reviewed" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: next } });
+    fireEvent.click(screen.getByTestId("save-yaml"));
+    await waitFor(() => expect(files.get("existing.yaml")).toBe(next));
+    const puts = calls.filter((call) => call.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[1]!.headers.get("if-match")).not.toBe(puts[0]!.headers.get("if-match"));
   });
 
   it("keeps inherited graph edits on a YAML conflict and blocks model management", async () => {

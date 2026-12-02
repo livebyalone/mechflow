@@ -72,11 +72,11 @@ needed.
 | Tool | One-liner |
 | --- | --- |
 | `list_models` | List allowed `.yaml` and `.yml` model files as root-relative IDs using `/`. |
-| `read_model` | Read a model file: return its original YAML, plus the parsed model or diagnostics. Invalid files still return `valid: false` and `isError: true`. |
-| `write_model` | Create or overwrite a model file from YAML. Invalid models are refused. |
-| `patch_model` | Apply a list of structural operations to a model, re-validate, and write it back. |
-| `mark_no_interaction` | Record that two nodes deliberately do not interact, silencing the matching ghost-edge finding. Idempotent. |
-| `add_interaction` | Add an interaction edge between two nodes (id generated from the endpoints), validate, and write it back. |
+| `read_model` | Read the original YAML and `hash`, plus the parsed model or diagnostics. Invalid files still return `valid: false` and `isError: true`. |
+| `write_model` | Create from YAML, or update an existing file with its current `expectedHash`. Invalid models are refused. |
+| `patch_model` | Apply structural operations to the reviewed `expectedHash` version, validate, and save once. |
+| `mark_no_interaction` | Record that two nodes deliberately do not interact, silencing the matching ghost-edge finding. Requires `expectedHash`. |
+| `add_interaction` | Add an interaction edge between two nodes (id generated from the endpoints). Requires `expectedHash`. |
 | `analyze_model` | Run the full analysis and return the combined report (summary, findings, matrix, ghost edges). |
 | `trace_effects` | Depth-bounded trace of a node's effects on downstream nodes. |
 | `list_ghost_edges` | List mechanic/entity pairs that look related but have no interaction edge. |
@@ -227,9 +227,30 @@ returns (finding `data` trimmed):
 The example models `boundary.yaml`, `combo.yaml`, `obsolete.yaml`,
 `exploit.yaml` and `narrow.yaml` each trigger one of the five findings.
 
+### Editing models
+
+Use `read_model` to inspect the YAML and get its `hash`. Send that hash as
+`expectedHash` to replace an existing model or to apply a patch. Successful
+writes return the new `hash`. `write_model { path, yaml }` without a hash is
+create-only, never an overwrite. The shared policy is in
+[Model files](model-files.md#conditional-writes).
+
+A precondition failure returns `isError: true` with a JSON text result
+containing `path`, `written: false`, `code`, and `message`:
+
+- `TARGET_EXISTS`: a create-only call found the name occupied.
+- `VERSION_REQUIRED`: a patch or interaction edit omitted the hash.
+- `INVALID_VERSION`: the provided hash is not a concrete content version.
+- `VERSION_CONFLICT`: the reviewed version no longer matches or became
+  unavailable; `hash` is the current version if available, otherwise `null`.
+- `MODEL_NOT_FOUND`: the patch source was missing when opened.
+
+On conflict, re-read the model and review the proposed change before sending
+another request. Do not repeat the old patch with a silently refreshed hash.
+
 ### The `patch_model` operations
 
-`patch_model` takes `{ path, operations }` where each operation is one of:
+`patch_model` takes `{ path, expectedHash, operations }` where each operation is one of:
 
 - `add_node {node}` · `update_node {id, node}` · `remove_node {id}`
 - `add_edge {edge}` · `update_edge {id, edge}` · `remove_edge {id}`
@@ -281,8 +302,8 @@ invariants: []              # optional
 Invalid models return validation errors, never a crash:
 
 - A path that escapes the models root returns a clean text error.
-- A model that fails to parse returns `{ valid: false, errors }` (write/patch)
-  or a text error (read).
+- A model that fails to parse returns `{ valid: false, errors }`; `read_model`
+  also returns the original `yaml` and `hash`.
 - A structural patch problem (e.g. adding a node that already exists) or a
   patch that produces an invalid model returns
   `{ valid: false, written: false, errors, message }`.
@@ -351,7 +372,8 @@ Returns the unconnected pair:
 
 ### 4. Resolve the ghost
 
-Two options:
+Call `read_model` for `watershed.yaml` and review it. Replace `<reviewed hash>`
+below with the returned `hash`. Two options:
 
 - **Connect them** with an interaction edge (id generated from the endpoints):
 
@@ -360,6 +382,7 @@ Two options:
     "name": "add_interaction",
     "arguments": {
       "path": "watershed.yaml",
+      "expectedHash": "<reviewed hash>",
       "from": "rain",
       "to": "river",
       "label": "feeds",
@@ -376,6 +399,7 @@ Two options:
     "name": "mark_no_interaction",
     "arguments": {
       "path": "watershed.yaml",
+      "expectedHash": "<reviewed hash>",
       "a": "rain",
       "b": "river",
       "reason": "River is modelled at a different timescale."

@@ -526,7 +526,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const { path, model, hash } = get();
     if (!path || !model) throw new Error("no model open");
     const yaml = serializeModelYaml(model);
-    const { hash: newHash } = await saveModel(path, yaml, hash ?? undefined, fetchImpl);
+    const { hash: newHash } = await saveModel(path, yaml, hash, fetchImpl);
     set({ hash: newHash, dirty: false });
   },
 

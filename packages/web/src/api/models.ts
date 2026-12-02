@@ -2,9 +2,8 @@
  * Client helpers for the mechflow model API served by `packages/server`.
  *
  * The editor loads a model via {@link fetchModel} (which returns the server's
- * content hash) and saves via {@link saveModel}. Passing the loaded hash back
- * as If-Match lets the server reject a write with 409 when the file changed on
- * disk meanwhile, so the editor never silently clobbers a concurrent edit.
+ * content hash) and saves via {@link saveModel}, which requires that hash.
+ * New models go through {@link createModel} and never replace a file.
  */
 
 import type { Report, SchemaError } from "@mechflow/core";
@@ -56,27 +55,40 @@ export interface ConflictResponse {
   conflict: true;
   /** The If-Match the client sent. */
   loaded: string;
-  /** The server's current hash. */
-  hash: string;
-  /** The server's current YAML. */
-  yaml: string;
+  /** The server's current hash, or null if the model is missing. */
+  hash: string | null;
+  /** The server's current YAML, or null if missing. */
+  yaml: string | null;
 }
 
 /**
  * Thrown by {@link saveModel} when the server rejects a write with 409 because
- * the file changed on disk since the browser loaded it. Carries the server's
- * current YAML so the editor can offer reload or overwrite.
+ * the base no longer matches. The editor must reload and review before saving.
  */
 export class ConflictError extends Error {
   constructor(
     public readonly path: string,
     public readonly loadedHash: string,
-    public readonly remoteHash: string,
-    public readonly remoteYaml: string,
+    public readonly remoteHash: string | null,
+    public readonly remoteYaml: string | null,
   ) {
-    super(`model changed on disk since loaded (${loadedHash} != ${remoteHash})`);
+    super("model changed or is unavailable on disk; reload and review before saving");
     this.name = "ConflictError";
   }
+}
+
+function requiredHash(hash: string | null): string {
+  if (!hash) throw new Error("Reload the model first: no file version is loaded.");
+  return hash;
+}
+
+async function writeFailure(response: Response, action: string, path: string): Promise<Error> {
+  const problem = await response.json().catch(() => null) as ConflictResponse | { error?: string } | null;
+  if (response.status === 409 && problem && "conflict" in problem && problem.conflict) {
+    return new ConflictError(path, problem.loaded, problem.hash, problem.yaml);
+  }
+  const detail = problem && "error" in problem ? problem.error : undefined;
+  return new Error(`failed to ${action} ${path}: ${detail ?? response.status}`);
 }
 
 function modelUrl(path: string): string {
@@ -156,34 +168,19 @@ export async function fetchReport(
   return (await res.json()) as Report;
 }
 
-/**
- * Save a model's YAML. When `ifMatch` is provided, a concurrent remote edit
- * produces a 409 and a {@link ConflictError} carrying the server's current
- * YAML; the editor then decides whether to auto-apply (no unsaved edits) or
- * surface a reload/overwrite banner (unsaved edits present).
- */
+/** Save only against the version the editor loaded; creation uses createModel. */
 export async function saveModel(
   path: string,
   yaml: string,
-  ifMatch?: string,
+  ifMatch: string | null,
   fetchImpl: typeof fetch = fetch,
 ): Promise<PutResult> {
-  const headers: Record<string, string> = { "content-type": "text/plain" };
-  if (ifMatch !== undefined) {
-    headers["if-match"] = ifMatch;
-  }
   const res = await fetchImpl(modelUrl(path), {
     method: "PUT",
-    headers,
+    headers: { "content-type": "text/plain", "if-match": requiredHash(ifMatch) },
     body: yaml,
   });
-  if (res.status === 409) {
-    const conflict = (await res.json()) as ConflictResponse;
-    throw new ConflictError(path, conflict.loaded, conflict.hash, conflict.yaml);
-  }
-  if (!res.ok) {
-    throw new Error(`failed to save ${path}: ${res.status}`);
-  }
+  if (!res.ok) throw await writeFailure(res, "save", path);
   return (await res.json()) as PutResult;
 }
 
@@ -198,7 +195,7 @@ export async function createModel(
     headers: { "content-type": "text/plain", "if-none-match": "*" },
     body: yaml,
   });
-  if (!res.ok) throw new Error(`failed to create ${path}: ${res.status}`);
+  if (!res.ok) throw await writeFailure(res, "create", path);
   return (await res.json()) as PutResult;
 }
 
@@ -206,26 +203,26 @@ export async function createModel(
 export async function renameModel(
   path: string,
   destination: string,
-  ifMatch?: string,
+  ifMatch: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   const res = await fetchImpl(`${modelUrl(path)}/rename`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...(ifMatch ? { "if-match": ifMatch } : {}) },
+    headers: { "content-type": "application/json", "if-match": requiredHash(ifMatch) },
     body: JSON.stringify({ path: destination }),
   });
-  if (!res.ok) throw new Error(`failed to rename ${path}: ${res.status}`);
+  if (!res.ok) throw await writeFailure(res, "rename", path);
 }
 
-/** Delete a model, checking the loaded hash when provided. */
+/** Delete only the loaded version. */
 export async function deleteModel(
   path: string,
-  ifMatch?: string,
+  ifMatch: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   const res = await fetchImpl(modelUrl(path), {
     method: "DELETE",
-    headers: ifMatch ? { "if-match": ifMatch } : undefined,
+    headers: { "if-match": requiredHash(ifMatch) },
   });
-  if (!res.ok) throw new Error(`failed to delete ${path}: ${res.status}`);
+  if (!res.ok) throw await writeFailure(res, "delete", path);
 }
