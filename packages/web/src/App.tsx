@@ -64,7 +64,7 @@ export function App(): JSX.Element {
   const loaded = useAppStore((s) => s.loaded);
   const report = useAppStore((s) => s.report);
   useEffect(() => {
-    if (selectedPath === null) setYamlDraftDirty(false);
+    setYamlDraftDirty(false);
   }, [selectedPath]);
 
   const create = async (): Promise<void> => {
@@ -307,10 +307,6 @@ export function App(): JSX.Element {
   }, []);
 
   const openModel = (path: string): void => {
-    if (yamlDraftDirty && path !== selectedPath) {
-      setManagementError("Save or discard YAML changes before switching models.");
-      return;
-    }
     setChosenFolder(parentOf(path));
     void useAppStore.getState().selectModel(path);
   };
@@ -526,20 +522,40 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   const [yamlConflict, setYamlConflict] = useState(false);
   const [yamlSaving, setYamlSaving] = useState(false);
   const lastPath = useRef(path);
+  const mounted = useRef(false);
+  const tabRef = useRef(tab);
+  const yamlRevision = useRef(0);
+  const yamlRequest = useRef<{ selectionId: number } | null>(null);
+  tabRef.current = tab;
   const yamlDirty = tab === "yaml" && yamlDraft !== yamlBaseline;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => onDraftDirtyChange(yamlDirty), [yamlDirty, onDraftDirtyChange]);
   useEffect(() => {
     const pathChanged = lastPath.current !== path;
     lastPath.current = path;
+    if (pathChanged) {
+      yamlRequest.current = null;
+      setYamlSaving(false);
+    }
     if (!pathChanged && yamlDirty) return;
+    yamlRevision.current = 0;
     setYamlDraft(loaded.yaml ?? "");
     setYamlBaseline(loaded.yaml ?? "");
     setYamlEntry(loaded.yaml ?? "");
     setYamlHash(loaded.hash);
     setYamlErrors([]);
     setYamlConflict(false);
-    setTab("graph");
+    // A same-path save echo or watch read must not change the user's view.
+    if (pathChanged) setTab("graph");
   }, [path, loaded]);
+  const isYamlRequestCurrent = (request: { selectionId: number }): boolean => {
+    const app = useAppStore.getState();
+    return mounted.current && yamlRequest.current === request &&
+      app.selectionId === request.selectionId && app.selectedPath === path;
+  };
   const [selection, setSelection] = useState<{ nodeId?: string; edgeId?: string }>({});
   const handleSelectionChange = (next: { nodeId?: string; edgeId?: string }): void => {
     setSelection((current) => current.nodeId === next.nodeId && current.edgeId === next.edgeId
@@ -568,37 +584,65 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     setTab("graph");
   };
   const saveYaml = async (): Promise<void> => {
-    const parsed = parseModelYaml(yamlDraft);
+    if (yamlRequest.current) return;
+    const snapshot = yamlDraft;
+    const parsed = parseModelYaml(snapshot);
     if (!parsed.ok) {
       setYamlErrors(parsed.errors.map((error) => `${error.path}: ${error.message}`));
       return;
     }
+    const request = {
+      selectionId: useAppStore.getState().selectionId,
+      revision: yamlRevision.current,
+    };
+    yamlRequest.current = request;
     setYamlSaving(true);
     setYamlErrors([]);
     setYamlConflict(false);
     try {
-      await saveModel(path, yamlDraft, yamlHash);
-      setTab("graph");
-      await useAppStore.getState().selectModel(path);
+      const { hash: newHash } = await saveModel(path, snapshot, yamlHash);
+      if (!isYamlRequestCurrent(request)) return;
+      // The response belongs to the click-time snapshot, not to any newer text.
+      // New text keeps its dirty state and can use the acknowledged save base.
+      setYamlHash(newHash);
+      setYamlBaseline(snapshot);
+      setYamlEntry(snapshot);
+      if (yamlRevision.current === request.revision && tabRef.current === "yaml") setTab("graph");
+      // Invalidate reads started before this write and review any later external write.
+      void useAppStore.getState().selectModel(path);
     } catch (error) {
-      if (error instanceof ConflictError) {
-        if (!yamlDirty) { setTab("graph"); await useAppStore.getState().selectModel(path); }
-        else setYamlConflict(true);
-      } else setYamlErrors([error instanceof Error ? error.message : String(error)]);
-    } finally { setYamlSaving(false); }
+      if (!isYamlRequestCurrent(request)) return;
+      // A conflict never replaces the local draft or its original If-Match base.
+      if (error instanceof ConflictError) setYamlConflict(true);
+      else setYamlErrors([error instanceof Error ? error.message : String(error)]);
+    } finally {
+      if (yamlRequest.current === request) {
+        yamlRequest.current = null;
+        if (mounted.current) setYamlSaving(false);
+      }
+    }
   };
   const reloadYaml = async (): Promise<void> => {
+    if (yamlRequest.current) return;
+    const request = { selectionId: useAppStore.getState().selectionId };
+    yamlRequest.current = request;
     setYamlSaving(true);
     try {
-      await useAppStore.getState().selectModel(path);
-      const { selectedPath, loaded: latest, loadError } = useAppStore.getState();
-      if (selectedPath !== path || !latest || loadError) return;
+      const applied = await useAppStore.getState().selectModel(path);
+      if (!applied || !isYamlRequestCurrent(request)) return;
+      const { loaded: latest, loadError } = useAppStore.getState();
+      if (!latest || loadError) return;
       // Reload discards the old draft (including any inherited graph edits),
       // rather than attaching the newer hash to those edits.
       if (latest.model && latest.hash !== null) useEditorStore.getState().load(path, latest.model, latest.hash);
       setYamlConflict(false);
       setTab("graph");
-    } finally { setYamlSaving(false); }
+    } finally {
+      if (yamlRequest.current === request) {
+        yamlRequest.current = null;
+        if (mounted.current) setYamlSaving(false);
+      }
+    }
   };
   // The selected finding's id is lifted here so both the panel (which sets it)
   // and the graph (which dims everything but it) can react. Reset it whenever
@@ -618,10 +662,21 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   // our own save echoing back, so the local edits just stay.
   const [graphConflict, setGraphConflict] = useState<LoadedModel | null>(null);
   const [graphSaveError, setGraphSaveError] = useState<string | null>(null);
-  useEffect(() => setGraphSaveError(null), [path]);
+  const graphSaveRequest = useRef<{ editorSession: number; selectionId: number; path: string } | null>(null);
+  useEffect(() => {
+    graphSaveRequest.current = null;
+    setGraphSaveError(null);
+  }, [path]);
   useEffect(() => {
     if (!path || !loaded.model || yamlDirty) return;
     const editor = useEditorStore.getState();
+    // Matching content is our own save echo (or an unchanged watch read).
+    // Do not reload it over the editor or reset the command history.
+    if (editor.path === path && loaded.hash === editor.hash) {
+      setGraphConflict(null);
+      if (editor.dirty) editor.scheduleAnalyze();
+      return;
+    }
     if (editor.path === path && editor.dirty) {
       if (loaded.hash !== editor.hash) setGraphConflict(loaded);
       // The fetched report describes the file, not the local edits.
@@ -633,6 +688,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   }, [path, loaded]);
   const reloadRemote = (): void => {
     if (!graphConflict?.model || graphConflict.hash === null) return;
+    graphSaveRequest.current = null;
     useEditorStore.getState().load(path, graphConflict.model, graphConflict.hash);
     setGraphConflict(null);
     setGraphSaveError(null);
@@ -656,13 +712,29 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const key = event.key.toLowerCase();
       if (key === "s") {
-        const { path: openPath, model } = useEditorStore.getState();
+        const { path: openPath, model, session: editorSession } = useEditorStore.getState();
         if (!openPath || !model) return;
         event.preventDefault();
+        if (graphSaveRequest.current) return;
+        const request = { editorSession, selectionId: useAppStore.getState().selectionId, path: openPath };
+        graphSaveRequest.current = request;
         setGraphSaveError(null);
-        void useEditorStore.getState().save().catch((error: unknown) => {
+        void useEditorStore.getState().save().then(() => {
+          if (!mounted.current || graphSaveRequest.current !== request ||
+              useEditorStore.getState().session !== editorSession) return;
+          const app = useAppStore.getState();
+          if (app.selectionId !== request.selectionId || app.selectedPath !== openPath) return;
+          // The acknowledged write supersedes any read started before it.
+          void app.selectModel(openPath);
+        }).catch((error: unknown) => {
+          if (!mounted.current || graphSaveRequest.current !== request ||
+              useEditorStore.getState().session !== editorSession) return;
+          const app = useAppStore.getState();
+          if (app.selectionId !== request.selectionId || app.selectedPath !== openPath) return;
           setGraphSaveError(error instanceof Error ? error.message : String(error));
-          if (error instanceof ConflictError) void useAppStore.getState().reload();
+          if (error instanceof ConflictError) void app.reload();
+        }).finally(() => {
+          if (graphSaveRequest.current === request) graphSaveRequest.current = null;
         });
       } else if (key === "z") {
         event.preventDefault();
@@ -757,6 +829,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
           <textarea id="yaml-source" data-testid="yaml-source" value={readOnly ? loaded.yaml : yamlDraft}
             readOnly={readOnly} spellCheck={false} rows={24}
             onChange={readOnly ? undefined : (event) => {
+              yamlRevision.current += 1;
               setYamlDraft(event.target.value); setYamlErrors([]); setYamlConflict(false);
             }} />
           {!readOnly && yamlConflict && <div role="alert" data-testid="yaml-conflict" className="alert">

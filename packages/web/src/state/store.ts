@@ -28,6 +28,8 @@ export interface AppState {
   /** Top-level failure message (listing or opening), or null. */
   loadError: string | null;
 
+  /** Identity of this selection; a path reopened after another model is a new session. */
+  selectionId: number;
   selectedPath: string | null;
   loaded: LoadedModel | null;
   report: Report | null;
@@ -35,8 +37,8 @@ export interface AppState {
 
   /** Fetch and populate the model list. */
   loadModels: () => Promise<void>;
-  /** Open a model: parse it, fetch its report, clear prior state. */
-  selectModel: (path: string) => Promise<void>;
+  /** Open a model: parse it, fetch its report, clear prior state. Resolves false if superseded. */
+  selectModel: (path: string) => Promise<boolean>;
   /** Replace the current analysis report (used by the editor's re-analyze). */
   setReport: (report: Report) => void;
   /** Re-open the currently selected model (used on live reload). */
@@ -54,11 +56,15 @@ function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+let selectionSequence = 0;
+let readSequence = 0;
+
 export const useAppStore = create<AppState>((set, get) => ({
   models: [],
   folders: [],
   loadingModels: false,
   loadError: null,
+  selectionId: 0,
   selectedPath: null,
   loaded: null,
   report: null,
@@ -75,25 +81,33 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectModel: async (path) => {
-    const samePath = get().selectedPath === path && get().loaded !== null;
+    const previous = get();
+    const samePath = previous.selectedPath === path && previous.loaded !== null;
+    const selectionId = previous.selectedPath === path ? previous.selectionId : ++selectionSequence;
+    const read = ++readSequence;
+    const isCurrent = () => get().selectionId === selectionId && get().selectedPath === path && read === readSequence;
     set({
+      selectionId,
       selectedPath: path,
       loadingSelected: !samePath,
       loadError: null,
-      loaded: samePath ? get().loaded : null,
-      report: samePath ? get().report : null,
+      loaded: samePath ? previous.loaded : null,
+      report: samePath ? previous.report : null,
     });
     try {
       const opened = await fetchModel(path);
+      if (!isCurrent()) return false;
       const report = opened.model ? await fetchReport(path) : null;
-      if (get().selectedPath !== path) return;
+      if (!isCurrent()) return false;
       set({
         loaded: { model: opened.model as Model | null, errors: opened.errors, hash: opened.hash, yaml: opened.yaml },
         report,
         loadingSelected: false,
       });
+      return true;
     } catch (error) {
-      set({ loadingSelected: false, loadError: errorMessage(error) });
+      if (isCurrent()) set({ loadingSelected: false, loadError: errorMessage(error) });
+      return false;
     }
   },
 
@@ -107,7 +121,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearSelection: () => {
-    set({ selectedPath: null, loaded: null, report: null, loadingSelected: false, loadError: null });
+    set({ selectionId: ++selectionSequence, selectedPath: null, loaded: null, report: null, loadingSelected: false, loadError: null });
   },
 
   handleModelChanged: (path) => {
@@ -118,7 +132,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   handleModelRemoved: (path) => {
     void get().loadModels();
     if (get().selectedPath === path) {
-      set({ selectedPath: null, loaded: null, report: null });
+      set({ selectionId: ++selectionSequence, selectedPath: null, loaded: null, report: null, loadingSelected: false });
     }
   },
 
@@ -128,6 +142,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       folders: [],
       loadingModels: false,
       loadError: null,
+      selectionId: ++selectionSequence,
       selectedPath: null,
       loaded: null,
       report: null,

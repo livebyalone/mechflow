@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { App } from "../src/App.js";
 import { useAppStore } from "../src/state/store.js";
 import { useEditorStore } from "../src/state/editor.js";
-import type { Model, Report } from "@mechflow/core";
+import { parseModelYaml, type Model, type Report } from "@mechflow/core";
 
 class ResizeObserverPolyfill {
   observe(): void {}
@@ -19,6 +19,12 @@ function ok(body: unknown): Response {
     status: 200,
     json: async () => body,
   } as unknown as Response;
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 /** Mutable response fixtures the fetch mock reads, so tests can change them. */
@@ -498,6 +504,13 @@ describe("watch reload with unsaved graph edits", () => {
           conflict: true, loaded: headers["if-match"], hash: "dag-hash-2", yaml: "name: Remote",
         }), { status: 409 }));
       }
+      const parsed = parseModelYaml(String(init.body));
+      if (!parsed.ok) throw new Error("test save produced invalid YAML");
+      const path = decodeURIComponent(url.slice("/api/models/".length));
+      fixtures.modelsByPath = {
+        ...fixtures.modelsByPath,
+        [path]: { model: parsed.model, errors: null, hash: "dag-hash-3" },
+      };
       return Promise.resolve(ok({ hash: "dag-hash-3" }));
     });
     expect(screen.queryByRole("button", { name: "Overwrite" })).toBeNull();
@@ -517,6 +530,56 @@ describe("watch reload with unsaved graph edits", () => {
     await editThenRemoteChange("dag-hash-1");
     expect(useEditorStore.getState().model?.nodes[0]?.name).toBe("Edited");
     expect(screen.queryByTestId("graph-conflict")).toBeNull();
+  });
+
+  it("keeps post-save edits through its own echo and detects a later external update", async () => {
+    fixtures.modelsByPath = {
+      ...fixtures.modelsByPath,
+      "dag.yaml": { model: graphModel("Local base"), errors: null, hash: "dag-hash-1" },
+    };
+    render(<App />);
+    await waitForList();
+    clickModel("dag.yaml");
+    await waitFor(() => expect(useEditorStore.getState().hash).toBe("dag-hash-1"));
+    await act(async () => useEditorStore.getState().updateNode("n1", { name: "Submitted" }));
+    const submitted = useEditorStore.getState().model!;
+
+    const saveResponse = deferred<Response>();
+    const get = currentFetch.getMockImplementation()!;
+    currentFetch.mockImplementation((url: string, init?: RequestInit) =>
+      init?.method === "PUT" ? saveResponse.promise : get(url, init));
+    await act(async () => fireEvent.keyDown(document.body, { key: "s", ctrlKey: true }));
+    await act(async () => useEditorStore.getState().updateNode("n1", { name: "Continued" }));
+    const continued = useEditorStore.getState().model;
+    const undoDepth = useEditorStore.getState().undoStack.length;
+
+    fixtures.modelsByPath = {
+      ...fixtures.modelsByPath,
+      "dag.yaml": { model: submitted, errors: null, hash: "dag-hash-2" },
+    };
+    await act(async () => {
+      saveResponse.resolve(ok({ ok: true, model: submitted, hash: "dag-hash-2" }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(useAppStore.getState().loaded?.hash).toBe("dag-hash-2"));
+    expect(useEditorStore.getState()).toMatchObject({
+      model: continued, hash: "dag-hash-2", dirty: true,
+    });
+    expect(useEditorStore.getState().undoStack).toHaveLength(undoDepth);
+    expect(screen.queryByTestId("graph-conflict")).toBeNull();
+
+    fixtures.modelsByPath = {
+      ...fixtures.modelsByPath,
+      "dag.yaml": { model: graphModel("External"), errors: null, hash: "dag-hash-3" },
+    };
+    await act(async () => FakeWebSocket.instances[0]!.emit({
+      type: "model-changed", path: "dag.yaml", hash: "dag-hash-3",
+    }));
+    await waitFor(() => expect(screen.getByTestId("graph-conflict")).toBeTruthy());
+    expect(useEditorStore.getState()).toMatchObject({
+      model: continued, hash: "dag-hash-2", dirty: true,
+    });
+    expect(useEditorStore.getState().undoStack).toHaveLength(undoDepth);
   });
 });
 

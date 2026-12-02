@@ -29,6 +29,13 @@ const initial: Model = {
 let files: Map<string, string>;
 let calls: { path: string; method: string; headers: Headers }[];
 let failNextModelFetch = false;
+let saveBarrier: Promise<void> | null = null;
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 function json(body: unknown, status = 200): Response {
   return { ok: status >= 200 && status < 300, status, json: async () => body } as Response;
@@ -38,6 +45,7 @@ beforeEach(() => {
   files = new Map([["existing.yaml", serializeModelYaml(initial)]]);
   calls = [];
   failNextModelFetch = false;
+  saveBarrier = null;
   useAppStore.getState().reset();
   useEditorStore.getState().reset();
   vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -76,6 +84,11 @@ beforeEach(() => {
     }
     if (method === "PUT") {
       if (headers.get("if-none-match") === "*" && files.has(rest)) return json({ error: "exists" }, 409);
+      if (saveBarrier) {
+        const barrier = saveBarrier;
+        saveBarrier = null;
+        await barrier;
+      }
       const yaml = String(init?.body);
       const parsed = parseModelYaml(yaml);
       if (!parsed.ok) return json({ errors: parsed.errors }, 422);
@@ -180,6 +193,62 @@ describe("model sidebar", () => {
     fireEvent.click(screen.getByTestId("save-yaml"));
     await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("Edited"));
     expect(screen.getByTestId("graph-empty")).toBeTruthy();
+  });
+
+  it("keeps YAML edits made during save and can save the new draft again", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const submitted = serializeModelYaml({ ...initial, name: "Submitted" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: submitted } });
+    const barrier = deferred<void>();
+    saveBarrier = barrier.promise;
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    const continued = serializeModelYaml({ ...initial, name: "Continued" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: continued } });
+    await act(async () => { barrier.resolve(); await Promise.resolve(); });
+    await waitFor(() => expect((screen.getByTestId("save-yaml") as HTMLButtonElement).disabled).toBe(false));
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(continued);
+    expect(screen.getByTestId("yaml-tab").getAttribute("aria-current")).toBe("page");
+    expect(screen.queryByTestId("yaml-conflict")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("save-yaml"));
+    await waitFor(() => expect(files.get("existing.yaml")).toBe(continued));
+    const puts = calls.filter((call) => call.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[0]!.headers.get("if-match")).toBe(`hash-${serializeModelYaml(initial).length}`);
+    expect(puts[1]!.headers.get("if-match")).toBe(`hash-${submitted.length}`);
+  });
+
+  it.each([200, 409])("ignores an old YAML %s response after switching models", async (status) => {
+    const otherYaml = serializeModelYaml({ ...initial, name: "Other" });
+    files.set("other.yaml", otherYaml);
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    fireEvent.change(screen.getByTestId("yaml-source"), {
+      target: { value: serializeModelYaml({ ...initial, name: "Old request" }) },
+    });
+    const barrier = deferred<void>();
+    saveBarrier = barrier.promise;
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    fireEvent.click(await screen.findByLabelText("other.yaml"));
+    await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("Other"));
+    if (status === 409) {
+      files.set("existing.yaml", serializeModelYaml({ ...initial, name: "Remote" }));
+    }
+    await act(async () => { barrier.resolve(); await Promise.resolve(); });
+
+    expect(screen.getByTestId("model-name").textContent).toBe("Other");
+    expect(useAppStore.getState()).toMatchObject({
+      selectedPath: "other.yaml", loaded: { hash: `hash-${otherYaml.length}` },
+    });
+    expect(screen.queryByTestId("yaml-conflict")).toBeNull();
+    expect(screen.queryByTestId("yaml-errors")).toBeNull();
   });
 
   it("shows invalid v1 YAML and field diagnostics in a read-only view", async () => {
