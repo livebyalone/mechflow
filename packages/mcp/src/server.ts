@@ -1,13 +1,11 @@
-import { readdirSync } from "node:fs";
-import path from "node:path";
 import { z } from "zod";
 import { parseModelYaml, serializeModelYaml, validateModel, type Model, type Edge } from "@mechflow/core";
-import { recoverStaleModels } from "@mechflow/files";
+import { listModelPaths } from "@mechflow/files";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
-  PathEscapeError,
+  modelFileError,
   readModelFile,
   resolveWithin,
   updateModelFile,
@@ -51,25 +49,7 @@ function jsonResult(value: unknown, isError = false): CallToolResult {
   return textResult(JSON.stringify(value, null, 2), isError);
 }
 
-/** Recursively collect *.yaml/*.yml paths under `root`, returned relative to it. */
-function listYamlFiles(root: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string): void => {
-    // A model a crashed writer left moved aside would otherwise vanish.
-    recoverStaleModels(dir);
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory()) walk(path.join(dir, entry.name));
-      else if (/\.ya?ml$/i.test(entry.name)) out.push(path.join(dir, entry.name));
-    }
-  };
-  walk(root);
-  return out.sort();
-}
-
-/**
- * Build the MCP server bound to a models root directory. All tool paths are
- * resolved against this root and rejected if they escape it.
- */
+/** Build the MCP server with the model file policy shared with HTTP. */
 export function createMcpServer(
   modelsRoot: string,
   name = "mechflow-mcp",
@@ -82,15 +62,14 @@ export function createMcpServer(
     {
       title: "List models",
       description:
-        "List every *.yaml model file under the models root as a JSON array of paths relative to the root.",
+        "List allowed .yaml and .yml model files as a JSON array of root-relative paths with / separators.",
       inputSchema: z.object({}),
     },
     async () => {
       try {
-        const files = listYamlFiles(modelsRoot);
-        return jsonResult(files.map((f) => path.relative(modelsRoot, f)));
+        return jsonResult(listModelPaths(modelsRoot).models);
       } catch (err) {
-        return textResult(`Failed to list models: ${(err as Error).message}`, true);
+        return textResult(modelFileError(err), true);
       }
     },
   );
@@ -113,7 +92,7 @@ export function createMcpServer(
         }
         return jsonResult({ path: rel, valid: true, yaml: text, model: result.model });
       } catch (err) {
-        return textResult(formatToolError(err), true);
+        return textResult(modelFileError(err), true);
       }
     },
   );
@@ -138,7 +117,7 @@ export function createMcpServer(
         writeModelFileAtomic(abs, yaml);
         return jsonResult({ path: rel, valid: true, written: true });
       } catch (err) {
-        return textResult(formatToolError(err), true);
+        return textResult(modelFileError(err), true);
       }
     },
   );
@@ -241,13 +220,6 @@ export function createMcpServer(
   return server;
 }
 
-/** Map internal errors to a clean, client-visible message. */
-function formatToolError(err: unknown): string {
-  if (err instanceof PathEscapeError || err instanceof PatchError) return err.message;
-  if (err instanceof Error) return err.message;
-  return String(err);
-}
-
 /** Shape any error from the shared patch pipeline into a client-visible result. */
 function handlePatchError(err: unknown, rel: string): CallToolResult {
   if (err instanceof ModelParseError) {
@@ -268,7 +240,7 @@ function handlePatchError(err: unknown, rel: string): CallToolResult {
       true,
     );
   }
-  return textResult(formatToolError(err), true);
+  return textResult(modelFileError(err), true);
 }
 
 /** Generate a unique interaction edge id from the endpoints, bumping on collision. */

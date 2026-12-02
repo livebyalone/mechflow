@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -86,6 +86,46 @@ describe("list_models", () => {
     expect(isError).toBe(false);
     const models = JSON.parse(text) as string[];
     expect(models).toContain("hub.yaml");
+  });
+
+  it("returns portable IDs for nested model files that read_model accepts", async () => {
+    mkdirSync(path.join(root, "经济 模型"));
+    writeFileSync(path.join(root, "经济 模型", "库存.YML"), VALID_YAML);
+    const { text, isError } = await callTool("list_models");
+    expect(isError).toBe(false);
+    expect(JSON.parse(text)).toEqual(["经济 模型/库存.YML"]);
+    const read = await callTool("read_model", { path: "经济 模型/库存.YML" });
+    expect(read.isError).toBe(false);
+    expect(JSON.parse(read.text).yaml).toBe(VALID_YAML);
+  });
+});
+
+describe("model directory policy", () => {
+  it("does not expose non-model or linked entries to model tools", async () => {
+    mkdirSync(path.join(root, "project"));
+    writeFileSync(path.join(root, "project", "model.yaml"), VALID_YAML);
+    writeFileSync(path.join(root, "notes.txt"), VALID_YAML);
+    symlinkSync(path.join(root, "project"), path.join(root, "shortcut"), process.platform === "win32" ? "junction" : "dir");
+    expect(JSON.parse((await callTool("list_models")).text)).toEqual(["project/model.yaml"]);
+
+    const ref = { path: "shortcut/model.yaml" };
+    const toolCalls: [string, Record<string, unknown>][] = [
+      ["read_model", ref],
+      ["write_model", { ...ref, yaml: VALID_YAML.replace("name: Test", "name: Changed") }],
+      ["patch_model", { ...ref, operations: [] }],
+      ["analyze_model", ref],
+      ["simulate", { ...ref, steps: 1, seed: 42 }],
+      ["find_dominant_combinations", { ...ref, objective: "stock", steps: 1, runs: 1, seed: 42 }],
+      ["read_model", { path: "notes.txt" }],
+    ];
+    for (const [name, args] of toolCalls) {
+      expect(await callTool(name, args), name).toEqual({ isError: true, text: "invalid or inaccessible model path" });
+    }
+    expect(readFileSync(path.join(root, "project", "model.yaml"), "utf8")).toBe(VALID_YAML);
+  });
+
+  it("reports a missing model without an absolute path", async () => {
+    expect(await callTool("read_model", { path: "missing.yaml" })).toEqual({ isError: true, text: "model not found" });
   });
 });
 

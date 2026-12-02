@@ -3,18 +3,19 @@ import {
   constants,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hashYaml, hashesMatch } from "./hash.js";
+import { inspectEntry, isModelFilename, parseSwapFileName } from "./path-policy.js";
 
 /**
  * Compare-and-swap writes for model files, shared by every writer (the HTTP
@@ -59,7 +60,7 @@ export function compareAndSwapFileSync(
 ): SwapResult {
   const tmp = tempPath(target);
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(tmp, data, "utf8");
+  writeFileSync(tmp, data, { encoding: "utf8", flag: "wx" });
   try {
     if (expected === undefined) {
       renameSync(tmp, target);
@@ -71,6 +72,7 @@ export function compareAndSwapFileSync(
     if (!retryOnMissing(() => renameModelAsideSync(target, staged))) return conflict(target);
     let keepStaged = false;
     try {
+      if (inspectEntry(staged, false) !== "file") throw new Error("invalid staged model file");
       if (!hashesMatch(hashYaml(readFileSync(staged, "utf8")), expected)) {
         // Put it back unless another writer already published a newer file,
         // which would have replaced this one anyway.
@@ -106,19 +108,24 @@ export function writeFileAtomicSync(target: string, data: string): void {
  * aside for an instant.
  */
 export function readModelText(target: string): string | null {
-  let text: string | null = null;
-  const read = (): boolean => retryOnMissing(() => (text = readFileSync(target, "utf8")));
-  return read() || (recoverStaleModel(target) && read()) ? text : null;
+  return withModelFile(target, () => readFileSync(target, "utf8"));
 }
 
-/**
- * True when `target` is a regular file. Like {@link readModelText}, retries
- * briefly while a concurrent swap has the file moved aside.
- */
+/** True for an ordinary file, retrying through the same swap window as readers. */
 export function isModelFileSync(target: string): boolean {
-  let file = false;
-  const check = (): boolean => retryOnMissing(() => (file = statSync(target).isFile()));
-  return (check() || (recoverStaleModel(target) && check())) && file;
+  return withModelFile(target, () => true) === true;
+}
+
+// Callers resolve the parent first; check the leaf again on each retry before
+// reading bytes, including immediately after any stale-aside recovery.
+function withModelFile<T>(target: string, load: () => T): T | null {
+  let result: T | null = null;
+  const read = (): boolean => retryOnMissing(() => {
+    const kind = inspectEntry(target, false);
+    if (kind === "missing") throw Object.assign(new Error("model not found"), { code: "ENOENT" });
+    if (kind === "file") result = load();
+  });
+  return read() || (recoverStaleModel(target) && read()) ? result : null;
 }
 
 /**
@@ -137,24 +144,6 @@ export function tempPath(target: string): string {
  */
 export function asidePath(target: string): string {
   return join(dirname(target), `.${basename(target)}.aside-${process.pid}-${randomUUID()}`);
-}
-
-/** A hidden swap file name, parsed: the model it belongs to and its writer. */
-export interface SwapFileName {
-  /** Base name of the model file. */
-  original: string;
-  /** `temp`: unpublished new content. `aside`: the model, moved aside. */
-  kind: "temp" | "aside";
-  pid: number;
-}
-
-const SWAP_FILE_RE = /^\.(.+)\.(tmp|aside)-(\d+)-[0-9a-f-]+$/;
-
-/** Parse a {@link tempPath} or {@link asidePath} base name; null for any other. */
-export function parseSwapFileName(name: string): SwapFileName | null {
-  const match = SWAP_FILE_RE.exec(name);
-  if (!match) return null;
-  return { original: match[1]!, kind: match[2] === "aside" ? "aside" : "temp", pid: Number(match[3]) };
 }
 
 /**
@@ -179,9 +168,9 @@ export const DEAD_WRITER_SWAP_MS = 1_000;
  */
 export function isStaleSwapFile(path: string, now = Date.now()): boolean {
   const parsed = parseSwapFileName(basename(path));
-  if (!parsed) return false;
-  const stats = statSync(path, { throwIfNoEntry: false });
-  if (!stats) return false;
+  if (!parsed || !isModelFilename(parsed.original)) return false;
+  const stats = lstatSync(path, { throwIfNoEntry: false });
+  if (!stats?.isFile() || stats.nlink !== 1) return false;
   const age = now - stats.ctimeMs;
   return age > STALE_SWAP_MS || (age > DEAD_WRITER_SWAP_MS && !processAlive(parsed.pid));
 }
@@ -218,7 +207,8 @@ function restoreAsides(dir: string, only: string | null, now: number): string[] 
   const restored: string[] = [];
   for (const entry of entries) {
     const parsed = parseSwapFileName(entry);
-    if (parsed?.kind !== "aside" || (only !== null && parsed.original !== only)) continue;
+    if (parsed?.kind !== "aside" || !isModelFilename(parsed.original) ||
+        (only !== null && parsed.original !== only)) continue;
     if (present.has(parsed.original)) continue;
     const aside = join(dir, entry);
     if (!isStaleSwapFile(aside, now)) continue;

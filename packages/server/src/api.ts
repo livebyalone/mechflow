@@ -1,31 +1,31 @@
 import {
   createReadStream,
-  existsSync,
   linkSync,
-  lstatSync,
   mkdirSync,
-  readFileSync,
-  realpathSync,
   readdirSync,
   renameSync,
-  rmSync,
-  statSync,
+  rmdirSync,
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { analyzeModel, parseModelYaml, serializeModelYaml, type Model } from "@mechflow/core";
-import { isRegularFile, isValidFolderPath, listFolders, listModels, MODEL_EXTENSIONS, resolveModelPath } from "./paths.js";
+import { resolveFolderPath, resolveStaticPath } from "./paths.js";
 import { ArchiveError, exportArchive, importArchive, MAX_ARCHIVE_BYTES } from "./archive.js";
 import {
   asidePath,
   compareAndSwapFileSync,
   hashYaml,
   hashesMatch,
-  isModelFileSync,
+  isModelFilename,
+  listModelPaths,
+  modelPathId,
   readModelText,
   renameModelAsideSync,
+  resolveModelPath,
+  resolveRootPath,
+  type RootPath,
 } from "@mechflow/files";
 
 /**
@@ -33,7 +33,7 @@ import {
  *
  * The router lives in {@link createRequestHandler}; these helpers each own one
  * concern (list / read / write / report / static) and are exported so tests can
- * exercise them directly. All filesystem access is confined to this module.
+ * exercise them directly. Model paths are authorized by @mechflow/files.
  */
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -87,114 +87,63 @@ function normalizeHeader(value: string | string[] | undefined): string | undefin
 
 /** List every model under `modelsRoot`. */
 export function handleListModels(modelsRoot: string, res: ServerResponse): void {
-  sendJson(res, 200, { models: listModels(modelsRoot), folders: listFolders(modelsRoot) });
-}
-
-/**
- * Where a would-be folder path stands: "invalid" (bad name, outside the root,
- * or through a symlink leaving it), "file" (a file is in the way), "exists"
- * (already a folder) or "new" (some of it is missing and may be created).
- * Every part that exists must be a real folder inside the root.
- */
-function folderStanding(
-  modelsRoot: string,
-  folderPath: string,
-): { state: "invalid" | "file" | "exists" | "new"; abs: string } {
-  const abs = isValidFolderPath(folderPath) ? resolveModelPath(modelsRoot, folderPath) : null;
-  if (!abs) return { state: "invalid", abs: "" };
-  const root = realpathSync(modelsRoot);
-  const parts = relative(modelsRoot, abs).split(sep);
-  for (let i = 1; i <= parts.length; i++) {
-    const part = join(modelsRoot, ...parts.slice(0, i));
-    let stat;
-    try {
-      stat = statSync(part);
-    } catch {
-      return { state: "new", abs }; // the rest of the path is new
-    }
-    if (!stat.isDirectory()) return { state: "file", abs };
-    const inside = relative(root, realpathSync(part));
-    if (inside.startsWith("..") || isAbsolute(inside)) return { state: "invalid", abs };
-  }
-  return { state: "exists", abs };
-}
-
-/** The path relative to the root, with forward slashes. */
-function relativeToRoot(modelsRoot: string, abs: string): string {
-  return relative(modelsRoot, abs).split(sep).join("/");
+  sendJson(res, 200, listModelPaths(modelsRoot));
 }
 
 /** Create a folder (and any missing parents) under the root. 409 when it already exists. */
 export function handleCreateFolder(modelsRoot: string, folderPath: string, res: ServerResponse): void {
-  const { state, abs } = folderStanding(modelsRoot, folderPath);
-  if (state === "invalid") return sendError(res, 400, "invalid folder path");
-  if (state === "file") return sendError(res, 409, "a file is in the way");
-  if (state === "exists") return sendError(res, 409, "folder already exists");
-  mkdirSync(abs, { recursive: true });
-  sendJson(res, 201, { ok: true, path: relativeToRoot(modelsRoot, abs) });
+  const entry = resolveFolderPath(modelsRoot, folderPath);
+  if (!entry) return sendError(res, 400, "invalid folder path");
+  if (entry.kind === "file") return sendError(res, 409, "a file is in the way");
+  if (entry.kind === "directory") return sendError(res, 409, "folder already exists");
+  mkdirSync(entry.absolute, { recursive: true });
+  sendJson(res, 201, { ok: true, path: entry.path });
 }
 
-/**
- * An existing folder under the root, by its real location, or null: the root
- * itself, a file, a missing path and anything resolving outside the root are
- * all null.
- */
-function existingFolder(modelsRoot: string, folderPath: string): string | null {
-  const abs = isValidFolderPath(folderPath) ? resolveModelPath(modelsRoot, folderPath) : null;
-  if (!abs) return null;
-  try {
-    if (!lstatSync(abs).isDirectory()) return null;
-  } catch {
-    return null;
+/** Verify a subtree before moving it, or collect empty directories for removal. */
+function folderTree(root: string, entry: RootPath, directoriesOnly: boolean): string[] | null {
+  const directories = [entry.absolute];
+  const pending = [entry];
+  for (let current = pending.pop(); current; current = pending.pop()) {
+    for (const name of readdirSync(current.absolute)) {
+      if (modelPathId(name) !== name) return null;
+      const child = resolveRootPath(root, `${current.path}/${name}`);
+      if (!child || child.kind === "missing") return null;
+      if (child.kind === "directory") {
+        directories.push(child.absolute);
+        pending.push(child);
+      } else if (directoriesOnly || !isModelFilename(name)) return null;
+    }
   }
-  const inside = relative(realpathSync(modelsRoot), realpathSync(abs));
-  return inside && !inside.startsWith("..") && !isAbsolute(inside) ? abs : null;
+  return directories;
 }
 
-/** True when `dir` holds nothing but (possibly nested) empty folders. */
-function holdsNoFiles(dir: string): boolean {
-  return readdirSync(dir).every((entry) => {
-    const abs = join(dir, entry);
-    return lstatSync(abs).isDirectory() && holdsNoFiles(abs);
-  });
-}
-
-/**
- * Rename or move a folder, models and all. The destination must not exist;
- * its missing parents are created. A folder cannot move inside itself.
- */
+/** Move an allowed folder without replacing an existing destination. */
 export function handleRenameFolder(modelsRoot: string, from: string, to: string, res: ServerResponse): void {
-  const source = existingFolder(modelsRoot, from);
-  if (!source) return sendError(res, 404, "folder not found");
-  const target = isValidFolderPath(to) ? resolveModelPath(modelsRoot, to) : null;
+  const source = resolveFolderPath(modelsRoot, from);
+  if (source?.kind !== "directory") return sendError(res, 404, "folder not found");
+  const target = resolveFolderPath(modelsRoot, to);
   if (!target) return sendError(res, 400, "invalid folder path");
-  if (target === source || target.startsWith(`${source}${sep}`)) {
+  const move = relative(source.absolute, target.absolute);
+  if (move === "" || (!isAbsolute(move) && move !== ".." && !move.startsWith(`..${sep}`))) {
     return sendError(res, 400, "a folder cannot move inside itself");
   }
-  try {
-    lstatSync(target);
-    return sendError(res, 409, "destination already exists");
-  } catch { /* destination is free */ }
-  // Missing parents are created, through the same checks as a new folder.
-  const parent = relativeToRoot(modelsRoot, dirname(target));
-  if (parent !== "") {
-    const standing = folderStanding(modelsRoot, parent);
-    if (standing.state === "invalid" || standing.state === "file") return sendError(res, 400, "invalid folder path");
-    if (standing.state === "new") mkdirSync(standing.abs, { recursive: true });
-  }
-  renameSync(source, target);
-  sendJson(res, 200, { ok: true, path: relativeToRoot(modelsRoot, target) });
+  if (target.kind !== "missing") return sendError(res, 409, "destination already exists");
+  if (!folderTree(modelsRoot, source, false)) return sendError(res, 409, "folder contains unsupported entries");
+  if (!target.parentExists) mkdirSync(dirname(target.absolute), { recursive: true });
+  renameSync(source.absolute, target.absolute);
+  sendJson(res, 200, { ok: true, path: target.path });
 }
 
 /** Delete a folder that holds no files (empty subfolders go with it). */
 export function handleDeleteFolder(modelsRoot: string, folderPath: string, res: ServerResponse): void {
-  const abs = existingFolder(modelsRoot, folderPath);
-  if (!abs) return sendError(res, 404, "folder not found");
-  if (!holdsNoFiles(abs)) return sendError(res, 409, "folder not empty");
-  rmSync(abs, { recursive: true });
+  const entry = resolveFolderPath(modelsRoot, folderPath);
+  if (entry?.kind !== "directory") return sendError(res, 404, "folder not found");
+  const directories = folderTree(modelsRoot, entry, true);
+  if (!directories) return sendError(res, 409, "folder not empty");
+  for (const directory of directories.reverse()) rmdirSync(directory);
   sendJson(res, 200, { ok: true });
 }
-
 
 /**
  * Return the YAML text, parsed model, and any validation errors for a model.
@@ -206,8 +155,8 @@ export function handleGetModel(
   modelPath: string,
   res: ServerResponse,
 ): void {
-  const abs = resolveModelPath(modelsRoot, modelPath);
-  const yaml = abs && isModelFileSync(abs) ? readModelText(abs) : null;
+  const entry = resolveModelPath(modelsRoot, modelPath);
+  const yaml = entry?.parentExists ? readModelText(entry.absolute) : null;
   if (yaml === null) return sendError(res, 404, "model not found");
   const result = parseModelYaml(yaml);
   if (result.ok) {
@@ -235,15 +184,15 @@ export function handlePutModel(
   ifMatch?: string,
   ifNoneMatch?: string,
 ): void {
-  const abs = resolveModelPath(modelsRoot, modelPath);
-  if (!abs) {
+  const entry = resolveModelPath(modelsRoot, modelPath);
+  if (!entry) {
     return sendError(res, 400, "invalid model path");
   }
   const result = parseModelYaml(body);
   if (!result.ok) {
     return sendJson(res, 422, { errors: result.errors });
   }
-  const swap = compareAndSwapFileSync(abs, body, ifNoneMatch === "*" ? null : ifMatch);
+  const swap = compareAndSwapFileSync(entry.absolute, body, ifNoneMatch === "*" ? null : ifMatch);
   if (!swap.ok) {
     if (ifNoneMatch === "*") return sendError(res, 409, "model already exists");
     return sendJson(res, 409, {
@@ -256,15 +205,6 @@ export function handlePutModel(
   sendJson(res, 200, { ok: true, model: result.model, hash: swap.hash });
 }
 
-function safeExistingModel(modelsRoot: string, path: string): string | null {
-  const abs = resolveModelPath(modelsRoot, path);
-  if (!abs || !MODEL_EXTENSIONS.has(extname(abs)) || !isModelFileSync(abs)) return null;
-  if (!lstatSync(abs).isFile()) return null;
-  const root = realpathSync(modelsRoot);
-  const rel = relative(root, realpathSync(abs));
-  return rel && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel) ? abs : null;
-}
-
 /** Move a model without replacing an existing file or following a path outside the root. */
 export function handleRenameModel(
   modelsRoot: string,
@@ -273,35 +213,26 @@ export function handleRenameModel(
   res: ServerResponse,
   ifMatch?: string,
 ): void {
-  const source = safeExistingModel(modelsRoot, modelPath);
-  if (!source) return sendError(res, 404, "model not found");
+  const sourceEntry = resolveModelPath(modelsRoot, modelPath);
+  if (!sourceEntry?.parentExists) return sendError(res, 404, "model not found");
+  const source = sourceEntry.absolute;
   const target = resolveModelPath(modelsRoot, destination);
-  if (!target || !MODEL_EXTENSIONS.has(extname(target))) {
-    return sendError(res, 400, "invalid destination path");
-  }
-  if (source === target) return sendError(res, 400, "destination matches source");
-  if (!existsSync(dirname(target))) return sendError(res, 400, "destination directory not found");
-  const root = realpathSync(modelsRoot);
-  const rel = relative(root, realpathSync(dirname(target)));
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    return sendError(res, 400, "invalid destination path");
-  }
-  try {
-    lstatSync(target);
-    return sendError(res, 409, "destination already exists");
-  } catch { /* destination is free */ }
+  if (!target) return sendError(res, 400, "invalid destination path");
+  if (relative(source, target.absolute) === "") return sendError(res, 400, "destination matches source");
+  if (!target.parentExists) return sendError(res, 400, "destination directory not found");
+  if (target.kind !== "missing") return sendError(res, 409, "destination already exists");
   const yaml = readModelText(source);
   if (yaml === null) return sendError(res, 404, "model not found");
   if (ifMatch !== undefined && !hashesMatch(hashYaml(yaml), ifMatch)) {
     return sendJson(res, 409, { conflict: true, hash: hashYaml(yaml), yaml });
   }
   const staged = stageModel(source);
-  const stagedYaml = readFileSync(staged, "utf8");
+  const stagedYaml = readModelText(staged);
   if (stagedYaml !== yaml) {
     return sendJson(res, 409, { conflict: true, recoveryPath: restoreStaged(source, staged) });
   }
   try {
-    linkSync(staged, target);
+    linkSync(staged, target.absolute);
   } catch (error) {
     const recoveryPath = restoreStaged(source, staged);
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
@@ -310,7 +241,7 @@ export function handleRenameModel(
     throw error;
   }
   unlinkSync(staged);
-  sendJson(res, 200, { ok: true, path: destination, hash: hashYaml(yaml) });
+  sendJson(res, 200, { ok: true, path: target.path, hash: hashYaml(yaml) });
 }
 
 /** Remove a model, checking the loaded hash when supplied. */
@@ -320,15 +251,16 @@ export function handleDeleteModel(
   res: ServerResponse,
   ifMatch?: string,
 ): void {
-  const abs = safeExistingModel(modelsRoot, modelPath);
-  if (!abs) return sendError(res, 404, "model not found");
+  const entry = resolveModelPath(modelsRoot, modelPath);
+  if (!entry?.parentExists) return sendError(res, 404, "model not found");
+  const abs = entry.absolute;
   const yaml = readModelText(abs);
   if (yaml === null) return sendError(res, 404, "model not found");
   if (ifMatch !== undefined && !hashesMatch(hashYaml(yaml), ifMatch)) {
     return sendJson(res, 409, { conflict: true, hash: hashYaml(yaml), yaml });
   }
   const staged = stageModel(abs);
-  if (readFileSync(staged, "utf8") !== yaml) {
+  if (readModelText(staged) !== yaml) {
     return sendJson(res, 409, { conflict: true, recoveryPath: restoreStaged(abs, staged) });
   }
   unlinkSync(staged);
@@ -341,8 +273,8 @@ export function handleReport(
   modelPath: string,
   res: ServerResponse,
 ): void {
-  const abs = resolveModelPath(modelsRoot, modelPath);
-  const yaml = abs && isModelFileSync(abs) ? readModelText(abs) : null;
+  const entry = resolveModelPath(modelsRoot, modelPath);
+  const yaml = entry?.parentExists ? readModelText(entry.absolute) : null;
   if (yaml === null) return sendError(res, 404, "model not found");
   const result = parseModelYaml(yaml);
   if (!result.ok) {
@@ -385,13 +317,8 @@ function serveFile(abs: string, res: ServerResponse): void {
  * (`index.html`) for any path that is not a real file.
  */
 export function handleStatic(webDist: string, pathname: string, res: ServerResponse): void {
-  const safe = resolveModelPath(webDist, pathname.replace(/^\//, ""));
-  if (safe && isRegularFile(safe)) {
-    serveFile(safe, res);
-    return;
-  }
-  const entry = join(webDist, "index.html");
-  if (isRegularFile(entry)) {
+  const entry = resolveStaticPath(webDist, pathname.replace(/^\//, "")) ?? resolveStaticPath(webDist, "index.html");
+  if (entry) {
     serveFile(entry, res);
   } else {
     sendError(res, 404, "not found");
@@ -447,13 +374,20 @@ export function createRequestHandler(
   return async (req, res) => {
     try {
       const method = req.method ?? "GET";
-      const url = new URL(req.url ?? "/", "http://localhost");
-      const pathname = decodeURIComponent(url.pathname);
+      // Keep the raw path until the shared policy sees it: URL parsing would
+      // otherwise collapse its dot segments before we can reject them.
+      const target = req.url ?? "/";
+      const question = target.indexOf("?");
+      const rawPath = question === -1 ? target : target.slice(0, question);
+      let pathname: string;
+      try { pathname = decodeURIComponent(rawPath); }
+      catch { return sendError(res, 400, "invalid request path"); }
+      const query = new URLSearchParams(question === -1 ? "" : target.slice(question + 1));
 
       if (pathname === "/api/archive") {
         if (method === "GET") {
-          const path = url.searchParams.get("path") ?? "";
-          const kind = url.searchParams.get("kind");
+          const path = query.get("path") ?? "";
+          const kind = query.get("kind");
           if (kind !== "game" && kind !== "folder") return sendError(res, 400, "archive kind required");
           try {
             const zip = exportArchive(modelsRoot, path, kind);
@@ -473,7 +407,7 @@ export function createRequestHandler(
           const body = await readArchiveBody(req);
           if (body === null) return sendError(res, 413, "archive is too large");
           try {
-            const path = importArchive(modelsRoot, body, url.searchParams.get("game") ?? undefined);
+            const path = importArchive(modelsRoot, body, query.get("game") ?? undefined);
             sendJson(res, 201, { path });
           } catch (error) {
             if (error instanceof ArchiveError) return sendError(res, error.status, error.message);
@@ -526,14 +460,9 @@ export function createRequestHandler(
           handleRenameModel(modelsRoot, base, destination, res, normalizeHeader(req.headers["if-match"]));
           return;
         }
-        // `/api/models/<path>/report` — only when the base path is a real file.
         if (method === "GET" && rest.endsWith("/report")) {
-          const base = rest.slice(0, -"/report".length);
-          const baseAbs = resolveModelPath(modelsRoot, base);
-          if (baseAbs && isModelFileSync(baseAbs)) {
-            handleReport(modelsRoot, base, res);
-            return;
-          }
+          handleReport(modelsRoot, rest.slice(0, -"/report".length), res);
+          return;
         }
         if (rest === "") {
           return sendError(res, 400, "model path required");

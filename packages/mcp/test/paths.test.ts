@@ -31,13 +31,9 @@ describe("resolveWithin", () => {
     expect(resolveWithin(root, "models/sub/a.yaml")).toBe(path.resolve(root, "models/sub/a.yaml"));
   });
 
-  it("collapses dot-dot segments that stay inside", () => {
-    expect(resolveWithin(root, "models/sub/../a.yaml")).toBe(path.resolve(root, "models/a.yaml"));
-  });
-
-  it("rejects a path that escapes the root", () => {
-    expect(() => resolveWithin(root, "../escape.yaml")).toThrow(PathEscapeError);
-    expect(() => resolveWithin(root, "../../etc/passwd")).toThrow(/escapes the models root/);
+  it("rejects dot segments instead of reinterpreting them", () => {
+    expect(() => resolveWithin(root, "models/sub/../a.yaml")).toThrow(PathEscapeError);
+    expect(() => resolveWithin(root, "../elsewhere.yaml")).toThrow(PathEscapeError);
   });
 
   it("rejects the root itself as a model path", () => {

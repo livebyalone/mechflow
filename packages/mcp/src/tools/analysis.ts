@@ -11,7 +11,7 @@ import {
   type Report,
 } from "@mechflow/core";
 import { argumentInteger, argumentObject } from "../argument-schema.js";
-import { PathEscapeError, readModelFile, resolveWithin } from "../paths.js";
+import { modelFileError, readModelFile, resolveWithin } from "../paths.js";
 
 /**
  * Analysis tool handlers. Each handler resolves its path against the models
@@ -58,13 +58,11 @@ export function loadModel(modelsRoot: string, rel: string): { model: Model; text
 
 /** Map any thrown error to a client-visible text/json error result. */
 export function handleError(err: unknown): CallToolResult {
-  if (err instanceof PathEscapeError) return textResult(err.message, true);
   if (err instanceof ToolError) return textResult(err.message, true);
   if (err instanceof ModelValidationError) {
     return jsonResult({ path: err.path, valid: false, errors: err.errors }, true);
   }
-  if (err instanceof Error) return textResult(err.message, true);
-  return textResult(String(err), true);
+  return textResult(modelFileError(err), true);
 }
 
 /**

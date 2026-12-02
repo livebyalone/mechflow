@@ -1,8 +1,8 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { zipSync, unzipSync } from "fflate";
-import { isStaleSwapFile, parseSwapFileName, readModelText, recoverStaleModel } from "@mechflow/files";
-import { isValidFolderPath, resolveModelPath } from "./paths.js";
+import { canonicalModelRoot, isModelFilename, isStaleSwapFile, modelPathId, parseSwapFileName, recoverStaleModel, resolveRootPath } from "@mechflow/files";
+import { folderPathId, resolveFolderPath } from "./paths.js";
 
 const MANIFEST = ".mechflow-archive.json";
 export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
@@ -17,14 +17,15 @@ type ArchiveKind = "game" | "folder";
 interface Manifest { version: 1; kind: ArchiveKind; name: string }
 
 function validName(name: string): boolean {
-  return name === name.trim() && !name.includes("/") && !name.includes("\\") && !name.includes("\0") &&
-    name !== "." && name !== ".." && isValidFolderPath(name);
+  return name === name.trim() && !name.includes("/") && folderPathId(name) === name;
 }
 
 function safeEntry(name: string): boolean {
-  const path = name.endsWith("/") ? name.slice(0, -1) : name;
-  return path.startsWith("content/") && path !== "content/" && !path.includes("\\") &&
-    path.split("/").every((part) => part !== "" && part !== "." && part !== ".." && !part.includes("\0"));
+  const folder = name.endsWith("/");
+  const path = folder ? name.slice(0, -1) : name;
+  const member = path.slice("content/".length);
+  return path.startsWith("content/") && modelPathId(member) === member &&
+    (folder || isModelFilename(member.split("/").at(-1)!));
 }
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -65,8 +66,10 @@ function zipChecksums(data: Uint8Array): Map<string, { crc: number; size: number
     try { name = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(at + 46, at + 46 + nameLength)); }
     catch { throw new ArchiveError("invalid ZIP archive"); }
     if (checksums.has(name)) throw new ArchiveError("archive has duplicate entries");
-    const mode = view.getUint32(at + 38, true) >>> 16;
-    if ((mode & 0xf000) === 0xa000) throw new ArchiveError("archive contains a symlink");
+    const type = (view.getUint32(at + 38, true) >>> 16) & 0xf000;
+    if (type !== 0 && type !== 0x8000 && type !== 0x4000) {
+      throw new ArchiveError("archive contains an unsupported file type");
+    }
     checksums.set(name, { crc: view.getUint32(at + 16, true), size: view.getUint32(at + 24, true) });
     at = next;
   }
@@ -74,7 +77,7 @@ function zipChecksums(data: Uint8Array): Map<string, { crc: number; size: number
   return checksums;
 }
 
-/** Export a complete real directory, retaining empty folders and file bytes. */
+/** Export a model directory, retaining empty folders and original YAML bytes. */
 export function exportArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint8Array {
   for (let attempt = 0; ; attempt++) {
     try { return buildArchive(modelsRoot, path, kind); }
@@ -86,17 +89,11 @@ export function exportArchive(modelsRoot: string, path: string, kind: ArchiveKin
 }
 
 function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint8Array {
-  if (!isValidFolderPath(path) || (kind === "game" && path.includes("/"))) {
-    throw new ArchiveError("invalid folder path");
-  }
-  const abs = resolveModelPath(modelsRoot, path);
-  if (!abs || !lstatSync(abs, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new ArchiveError("folder not found", 404);
-  }
-  const root = realpathSync(modelsRoot);
-  const rel = relative(root, realpathSync(abs));
-  if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) throw new ArchiveError("invalid folder path");
-  const manifest: Manifest = { version: 1, kind, name: basename(path) };
+  const id = folderPathId(path);
+  if (id === null || (kind === "game" && id.includes("/"))) throw new ArchiveError("invalid folder path");
+  const folder = resolveRootPath(modelsRoot, id);
+  if (folder?.kind !== "directory") throw new ArchiveError("folder not found", 404);
+  const manifest: Manifest = { version: 1, kind, name: id.split("/").at(-1)! };
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
   const entries: Record<string, Uint8Array> = { [MANIFEST]: manifestBytes };
   let bytes = manifestBytes.length;
@@ -107,6 +104,7 @@ function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint
     for (const item of children) {
       const swap = parseSwapFileName(item.name);
       if (swap) {
+        if (!item.isFile() || !isModelFilename(swap.original)) throw new ArchiveError("folder contains an unsupported entry");
         if (listed.has(swap.original)) continue;
         // The model is absent from this snapshot. While a swap is live it is
         // about to come back: retry instead of returning a ZIP without it.
@@ -122,28 +120,28 @@ function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint
       }
       if (++count > MAX_ENTRIES) throw new ArchiveError("folder has too many entries", 413);
       const entry = `${prefix}${item.name}`;
-      if (!safeEntry(entry)) throw new ArchiveError("folder contains an unsupported path");
-      const source = join(dir, item.name);
-      if (item.isDirectory()) {
+      if (!safeEntry(item.isDirectory() ? `${entry}/` : entry)) {
+        throw new ArchiveError("folder contains an unsupported path or file type");
+      }
+      const source = resolveRootPath(modelsRoot, `${id}/${entry.slice("content/".length)}`);
+      if (!source) throw new ArchiveError("folder contains a link or unsupported file");
+      if (source.kind === "directory") {
         entries[`${entry}/`] = new Uint8Array();
-        walk(source, `${entry}/`);
-      } else if (item.isFile()) {
-        if (/\.ya?ml$/i.test(item.name) && readModelText(source) === null) {
-          throw new ArchiveError("model save in progress", 409);
-        }
-        try { entries[entry] = readFileSync(source); }
+        walk(source.absolute, `${entry}/`);
+      } else {
+        if (source.kind === "missing") throw new ArchiveError("model save in progress", 409);
+        if (!isModelFilename(item.name)) throw new ArchiveError("folder contains an unsupported file type");
+        try { entries[entry] = readFileSync(source.absolute); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ArchiveError("model save in progress", 409);
           throw error;
         }
         bytes += entries[entry].byteLength;
         if (bytes > MAX_CONTENT_BYTES) throw new ArchiveError("folder is too large to export", 413);
-      } else {
-        throw new ArchiveError("folder contains a symlink or unsupported file");
       }
     }
   };
-  walk(abs, "content/");
+  walk(folder.absolute, "content/");
   const zip = zipSync(entries);
   if (zip.byteLength > MAX_ARCHIVE_BYTES) throw new ArchiveError("archive is too large", 413);
   return zip;
@@ -187,17 +185,16 @@ export function importArchive(modelsRoot: string, data: Uint8Array, game?: strin
   if (manifest.kind === "game" && game !== undefined) throw new ArchiveError("game archives cannot target an existing game");
   if (manifest.kind === "folder" && (!game || !validName(game))) throw new ArchiveError("choose a destination game");
   const destination = manifest.kind === "game" ? manifest.name : `${game}/${manifest.name}`;
-  const target = resolveModelPath(modelsRoot, destination);
-  if (!target) throw new ArchiveError("invalid destination");
-  const parent = dirname(target);
-  if (manifest.kind === "folder" && !lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+  const root = canonicalModelRoot(modelsRoot);
+  if (!root) throw new ArchiveError("model directory not found", 404);
+  if (game !== undefined && resolveFolderPath(root, game)?.kind !== "directory") {
     throw new ArchiveError("destination game not found", 404);
   }
-  if (realpathSync(parent) !== (manifest.kind === "game" ? realpathSync(modelsRoot) : realpathSync(join(modelsRoot, game!)))) {
-    throw new ArchiveError("invalid destination");
-  }
-  if (lstatSync(target, { throwIfNoEntry: false })) throw new ArchiveError("destination already exists", 409);
-  const staged = mkdtempSync(join(modelsRoot, ".archive-import-"));
+  const entry = resolveFolderPath(root, destination);
+  if (!entry?.parentExists) throw new ArchiveError("invalid destination");
+  if (entry.kind !== "missing") throw new ArchiveError("destination already exists", 409);
+  const target = entry.absolute;
+  const staged = mkdtempSync(join(root, ".archive-import-"));
   try {
     for (const [name, value] of Object.entries(entries)) {
       if (name === MANIFEST) continue;

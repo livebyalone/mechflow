@@ -1,41 +1,24 @@
-import { compareAndSwapFileSync, hashYaml, readModelText, writeFileAtomicSync } from "@mechflow/files";
-import path from "node:path";
+import { compareAndSwapFileSync, hashYaml, readModelText, resolveModelPath, writeFileAtomicSync } from "@mechflow/files";
 
 /**
- * Thrown when a tool argument refers to a path outside the models root.
- * Kept separate so the server can report it as a client-visible tool error
- * rather than an internal failure.
+ * Thrown when the shared model file policy does not allow a tool path.
  */
 export class PathEscapeError extends Error {
   override name = "PathEscapeError";
 }
 
-/**
- * Resolve a model-root-relative path against the models root and confirm it
- * stays inside the root. Rejects anything that would escape (e.g. `../secret`).
- *
- * The check is done on the resolved absolute paths so that symlink-free lexical
- * traversal is not enough: `resolve` collapses `..` before comparing prefixes.
- */
+/** Resolve an allowed model path, or throw a diagnostic without filesystem details. */
 export function resolveWithin(root: string, relative: string): string {
-  const absRoot = path.resolve(root);
-  const absTarget = path.resolve(absRoot, relative);
-  if (absTarget === absRoot) {
-    throw new PathEscapeError(`path "${relative}" is the models root itself, not a model file`);
-  }
-  if (!absTarget.startsWith(absRoot + path.sep)) {
-    throw new PathEscapeError(`path "${relative}" escapes the models root`);
-  }
-  return absTarget;
+  const entry = resolveModelPath(root, relative);
+  if (!entry) throw new PathEscapeError("invalid or inaccessible model path");
+  return entry.absolute;
 }
 
 /** Read a model file's raw YAML text. Throws an ENOENT error if it is missing. */
 export function readModelFile(absPath: string): string {
   const text = readModelText(absPath);
   if (text === null) {
-    throw Object.assign(new Error(`ENOENT: no such file or directory, open '${absPath}'`), {
-      code: "ENOENT",
-    });
+    throw Object.assign(new Error("model not found"), { code: "ENOENT" });
   }
   return text;
 }
@@ -58,6 +41,13 @@ export class ModelConflictError extends Error {
   constructor(readonly path: string) {
     super(`model "${path}" kept changing on disk while it was being updated; try again`);
   }
+}
+
+/** Client-visible counterpart to errors from filesystem operations. */
+export function modelFileError(error: unknown): string {
+  if (error instanceof PathEscapeError || error instanceof ModelConflictError) return error.message;
+  if ((error as NodeJS.ErrnoException | undefined | null)?.code === "ENOENT") return "model not found";
+  return "model file operation failed";
 }
 
 /** How many times {@link updateModelFile} re-reads after losing a race. */

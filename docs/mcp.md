@@ -6,9 +6,10 @@ root: read/inspect models, edit them (write/patch), run the core analysis
 (ghost edges, effect traces, interaction matrix), simulate, and search for
 strategies that break the design.
 
-Every tool path is resolved against the models root and rejected if it escapes
-it. Every write is validated with the core schema before it hits disk, so an
-invalid model is refused rather than written.
+All tool paths follow the shared [model file access policy](model-files.md):
+use project-relative `.yaml` or `.yml` paths, with no linked files or folders.
+Every write is validated with the core schema before it hits disk, so an invalid
+model is refused rather than written.
 
 ## Build
 
@@ -70,7 +71,7 @@ needed.
 
 | Tool | One-liner |
 | --- | --- |
-| `list_models` | List every `*.yaml` model file under the models root as a JSON array of paths. |
+| `list_models` | List allowed `.yaml` and `.yml` model files as root-relative IDs using `/`. |
 | `read_model` | Read a model file: return its original YAML, plus the parsed model or diagnostics. Invalid files still return `valid: false` and `isError: true`. |
 | `write_model` | Create or overwrite a model file from YAML. Invalid models are refused. |
 | `patch_model` | Apply a list of structural operations to a model, re-validate, and write it back. |

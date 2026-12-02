@@ -1,6 +1,8 @@
 import {
+  mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -112,6 +114,19 @@ describe("createWatcher", () => {
     await sleep(DEBOUNCE_MS + 100);
 
     expect(events).toHaveLength(0);
+  });
+
+  it("does not publish changes through an alias or from a non-model file", async () => {
+    const project = join(dir, "watched-project");
+    mkdirSync(project);
+    symlinkSync(project, join(dir, "watched-alias"), process.platform === "win32" ? "junction" : "dir");
+    const events: ModelWatchEvent[] = [];
+    await watch(events);
+    writeFileSync(join(project, "notes.txt"), MODEL);
+    writeFileSync(join(project, "stock.yml"), MODEL);
+    await waitEvents(events, 1);
+    await sleep(DEBOUNCE_MS + 100);
+    expect(events.map((event) => event.path)).toEqual([join("watched-project", "stock.yml")]);
   });
 
   it("emits model-removed when a file is deleted", async () => {

@@ -1,6 +1,6 @@
-import { basename, relative } from "node:path";
+import { relative, sep } from "node:path";
 import { watch as chokidarWatch, type FSWatcher } from "chokidar";
-import { hashYaml, isModelFileSync, parseSwapFileName, readModelText } from "@mechflow/files";
+import { canonicalModelRoot, hashYaml, modelPathId, readModelText, resolveModelPath, resolveRootPath } from "@mechflow/files";
 
 /**
  * File watching for the models directory.
@@ -36,22 +36,29 @@ export function createWatcher(
   modelsRoot: string,
   onChange: (event: ModelWatchEvent) => void,
 ): WatcherHandle {
+  const root = canonicalModelRoot(modelsRoot);
+  if (!root) return { ready: Promise.resolve(), close: () => undefined };
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  const schedule = (abs: string, rel: string): void => {
+  const schedule = (absolute: string): void => {
+    const rel = relative(root, absolute);
+    const id = rel.split(sep).join("/");
+    if (modelPathId(id) !== id || !resolveModelPath(root, id)) return;
     const existing = timers.get(rel);
     if (existing) clearTimeout(existing);
     timers.set(
       rel,
       setTimeout(() => {
         timers.delete(rel);
-        emit(abs, rel);
+        emit(rel);
       }, DEBOUNCE_MS),
     );
   };
 
-  const emit = (abs: string, rel: string): void => {
-    const yaml = isModelFileSync(abs) ? readModelText(abs) : null;
+  const emit = (rel: string): void => {
+    const entry = resolveModelPath(root, rel);
+    if (!entry) return;
+    const yaml = entry.parentExists ? readModelText(entry.absolute) : null;
     if (yaml !== null) {
       onChange({ type: "model-changed", path: rel, hash: hashYaml(yaml) });
     } else {
@@ -59,9 +66,13 @@ export function createWatcher(
     }
   };
 
-  const watcher: FSWatcher = chokidarWatch(modelsRoot, {
+  const watcher: FSWatcher = chokidarWatch(root, {
     ignoreInitial: true,
-    ignored: (p: string) => parseSwapFileName(basename(p)) !== null,
+    followSymlinks: false,
+    ignored: (p: string) => {
+      const id = relative(root, p).split(sep).join("/");
+      return id !== "" && (modelPathId(id) !== id || !resolveRootPath(root, id));
+    },
   });
 
   // Resolve once the initial scan finishes so callers can write a file after
@@ -70,12 +81,12 @@ export function createWatcher(
     watcher.once("ready", () => resolve());
   });
 
-  watcher.on("add", (p) => schedule(p, relative(modelsRoot, p)));
-  watcher.on("change", (p) => schedule(p, relative(modelsRoot, p)));
+  watcher.on("add", schedule);
+  watcher.on("change", schedule);
   // Debounced like the others: a compare-and-swap write (`@mechflow/files`)
   // moves the file aside for an instant, so an unlink is often followed at
   // once by the new file. `emit` decides changed vs removed when it fires.
-  watcher.on("unlink", (p) => schedule(p, relative(modelsRoot, p)));
+  watcher.on("unlink", schedule);
 
   return {
     ready,

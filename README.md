@@ -56,7 +56,8 @@ Open <http://localhost:3000> and pick a model from `models/examples/`.
 
 Server options:
 
-- `--models <dir>` sets the folder of YAML models (default `./models`).
+- `--models <dir>` selects an existing folder of YAML models (default `./models`).
+  See the [model file access policy](docs/model-files.md) shared by HTTP and MCP.
 - `--port <n>` sets the port (default 3000).
 
 The server listens on 127.0.0.1 only and has no authentication, so it is

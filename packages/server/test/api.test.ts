@@ -13,8 +13,17 @@ import type { AddressInfo } from "node:net";
 import type { ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, PACKAGE } from "../src/index.js";
-import { handlePutModel, restoreStaged, stageModel } from "../src/api.js";
-import { listModels, resolveModelPath } from "../src/paths.js";
+import {
+  handleDeleteModel,
+  handleGetModel,
+  handleListModels,
+  handlePutModel,
+  handleRenameModel,
+  handleReport,
+  restoreStaged,
+  stageModel,
+} from "../src/api.js";
+import { listModelPaths, resolveModelPath } from "@mechflow/files";
 
 const VALID_MODEL = `version: 1
 name: Test Model
@@ -142,11 +151,11 @@ describe("path helpers", () => {
 
   it("resolves a normal relative path inside the root", () => {
     const abs = resolveModelPath(modelsRoot, "sub/nested.yaml");
-    expect(abs).toBe(join(modelsRoot, "sub", "nested.yaml"));
+    expect(abs).toMatchObject({ path: "sub/nested.yaml", kind: "file" });
   });
 
   it("lists models recursively and sorted", () => {
-    expect(listModels(modelsRoot)).toEqual([
+    expect(listModelPaths(modelsRoot).models).toEqual([
       "invalid.yaml",
       "sub/nested.yaml",
       "valid.yaml",
@@ -154,7 +163,7 @@ describe("path helpers", () => {
   });
 
   it("returns an empty list for a missing root", () => {
-    expect(listModels(join(modelsRoot, "does-not-exist"))).toEqual([]);
+    expect(listModelPaths(join(modelsRoot, "does-not-exist"))).toEqual({ models: [], folders: [] });
   });
 });
 
@@ -305,6 +314,62 @@ describe("model management API", () => {
     expect((await post("../escape.yaml")).status).toBe(400);
     expect((await post("bad.txt")).status).toBe(400);
     expect(existsSync(join(modelsRoot, "valid.yaml"))).toBe(true);
+  });
+});
+
+describe("model path policy across handlers", () => {
+  it("returns the same nested ID that it accepts for reading", async () => {
+    const folder = join(modelsRoot, "经济 模型");
+    mkdirSync(folder);
+    try {
+      const id = "经济 模型/库存.YML";
+      const url = `/api/models/${id.split("/").map(encodeURIComponent).join("/")}`;
+      expect((await request("PUT", url, VALID_MODEL)).status).toBe(200);
+      expect((await request("GET", "/api/models")).json).toMatchObject({ models: expect.arrayContaining([id]) });
+      expect((await request("GET", url)).json).toMatchObject({ yaml: VALID_MODEL });
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps unapproved entries out of lists, reads, reports and mutations", () => {
+    const folder = join(modelsRoot, "managed-policy");
+    const project = join(folder, "project");
+    const model = join(project, "model.yaml");
+    mkdirSync(project, { recursive: true });
+    try {
+      writeFileSync(model, VALID_MODEL);
+      writeFileSync(join(folder, "notes.txt"), VALID_MODEL);
+      symlinkSync(project, join(folder, "shortcut"), process.platform === "win32" ? "junction" : "dir");
+      const alias = "managed-policy/shortcut/model.yaml";
+      const list = captureRes();
+      handleListModels(modelsRoot, list.res);
+      expect((JSON.parse(list.getBody()) as { models: string[] }).models.filter((id) => id.startsWith("managed-policy/")))
+        .toEqual(["managed-policy/project/model.yaml"]);
+      const get = captureRes();
+      handleGetModel(modelsRoot, alias, get.res);
+      expect(get.getStatus()).toBe(404);
+      expect(JSON.parse(get.getBody())).toEqual({ error: "model not found" });
+      const report = captureRes();
+      handleReport(modelsRoot, alias, report.res);
+      expect(report.getStatus()).toBe(404);
+      const put = captureRes();
+      handlePutModel(modelsRoot, alias, VALID_MODEL.replace("Test Model", "Changed"), put.res);
+      expect(put.getStatus()).toBe(400);
+      const move = captureRes();
+      handleRenameModel(modelsRoot, "managed-policy/project/model.yaml", "managed-policy/shortcut/new.yaml", move.res);
+      expect(move.getStatus()).toBe(400);
+      const del = captureRes();
+      handleDeleteModel(modelsRoot, alias, del.res);
+      expect(del.getStatus()).toBe(404);
+      const notes = captureRes();
+      handleGetModel(modelsRoot, "managed-policy/notes.txt", notes.res);
+      expect(notes.getStatus()).toBe(404);
+      expect(readFileSync(model, "utf8")).toBe(VALID_MODEL);
+      expect(existsSync(join(project, "new.yaml"))).toBe(false);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { zipSync, unzipSync } from "fflate";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer } from "../src/index.js";
+import { exportArchive, importArchive } from "../src/archive.js";
 
 const modelsRoot = mkdtempSync(join(tmpdir(), "mechflow-archive-"));
 const webDist = mkdtempSync(join(tmpdir(), "mechflow-archive-web-"));
@@ -31,6 +32,47 @@ async function upload(zip: Uint8Array, game?: string): Promise<Response> {
   const suffix = game ? `?game=${encodeURIComponent(game)}` : "";
   return fetch(`${base}/api/archive${suffix}`, { method: "POST", body: Buffer.from(zip), headers: { "content-type": "application/zip" } });
 }
+
+describe("archive model directory policy", () => {
+  it("refuses linked folders as export sources, descendants or import destinations", () => {
+    const project = join(modelsRoot, "ArchivePolicy");
+    const sub = join(project, "Content");
+    const link = join(project, "Shortcut");
+    const shortcut = join(modelsRoot, "ShortcutGame");
+    mkdirSync(sub, { recursive: true });
+    try {
+      writeFileSync(join(sub, "stock.yml"), yaml);
+      const archive = exportArchive(modelsRoot, "ArchivePolicy/Content", "folder");
+      const type = process.platform === "win32" ? "junction" : "dir";
+      symlinkSync(sub, link, type);
+      symlinkSync(project, shortcut, type);
+      expect(() => exportArchive(modelsRoot, "ShortcutGame/Content", "folder")).toThrow(/folder not found/);
+      expect(() => exportArchive(modelsRoot, "ArchivePolicy", "game")).toThrow(/unsupported|link/);
+      expect(() => importArchive(modelsRoot, archive, "ShortcutGame")).toThrow(/destination game not found/);
+      expect(readFileSync(join(sub, "stock.yml"), "utf8")).toBe(yaml);
+    } finally {
+      rmSync(shortcut, { force: true });
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("does not pack or unpack non-model files as part of a model directory", () => {
+    const project = join(modelsRoot, "ExtraFiles");
+    mkdirSync(project);
+    try {
+      writeFileSync(join(project, "notes.txt"), "not a model\n");
+      expect(() => exportArchive(modelsRoot, "ExtraFiles", "game")).toThrow(/unsupported/);
+      const archive = zipSync({
+        ".mechflow-archive.json": Buffer.from('{"version":1,"kind":"game","name":"NotesGame"}'),
+        "content/notes.txt": Buffer.from("not a model\n"),
+      });
+      expect(() => importArchive(modelsRoot, archive)).toThrow(/unsafe path/);
+      expect(existsSync(join(modelsRoot, "NotesGame"))).toBe(false);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("archive HTTP round trips", () => {
   it("exports and restores a complete game with graph bytes and empty folders", async () => {

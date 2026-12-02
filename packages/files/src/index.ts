@@ -1,11 +1,12 @@
 export { hashYaml, hashesMatch } from "./hash.js";
+export { canonicalModelRoot, isModelFilename, modelPathId, parseSwapFileName, type SwapFileName } from "./path-policy.js";
+export { listModelPaths, resolveModelPath, resolveRootPath, type RootPath } from "./paths.js";
 export {
   asidePath,
   compareAndSwapFileSync,
   DEAD_WRITER_SWAP_MS,
   isStaleSwapFile,
   isModelFileSync,
-  parseSwapFileName,
   readModelText,
   recoverStaleModel,
   recoverStaleModels,
@@ -13,6 +14,5 @@ export {
   STALE_SWAP_MS,
   tempPath,
   writeFileAtomicSync,
-  type SwapFileName,
   type SwapResult,
 } from "./swap.js";
