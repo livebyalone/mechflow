@@ -7,9 +7,12 @@
 import { PoolNodeSchema, validateModel } from "../model/schema.js";
 import type { Model, PoolNode, Strategy } from "../model/types.js";
 import { createEngine, FormulaEvaluationError, type Engine } from "./engine.js";
+import { ResourceOverflowError } from "./quantity.js";
 import { createRng, type Rng } from "./rng.js";
 import type {
+  FailedRunEnd,
   InteractiveSchedule,
+  RunFailure,
   SimError,
   SimState,
   StepInput,
@@ -55,7 +58,7 @@ export interface Run {
 
 export type CreateRunResult = { ok: true; run: Run } | { ok: false; errors: SimError[] };
 
-/** Run `model` until `options.steps` steps or an end condition. */
+/** Run to completion or return the partial trace with `end.reason === "error"`. */
 export function simulate(model: Model, options: RunOptions): SimulateResult {
   const errors: SimError[] = [];
   if (options.steps === undefined) {
@@ -66,6 +69,32 @@ export function simulate(model: Model, options: RunOptions): SimulateResult {
   if (errors.length > 0 || !created.ok) return { ok: false, errors };
   while (created.run.step() !== null);
   return { ok: true, trace: created.run.trace };
+}
+
+/** Describe a failed engine step without publishing an incomplete record. */
+export function stepError(error: unknown, step: number): FailedRunEnd {
+  const path = error instanceof FormulaEvaluationError || error instanceof ResourceOverflowError
+    ? error.path
+    : undefined;
+  return {
+    reason: "error",
+    step,
+    message: error instanceof Error ? error.message : String(error),
+    ...(path ? { path } : {}),
+  };
+}
+
+/** Convert a failed run into a batch/search error, preserving replay information. */
+export function failedRunDiagnostic(end: FailedRunEnd, context: Omit<RunFailure, "step">): SimError {
+  const { runIndex, seed, stepsRun, rollout } = context;
+  const trial = rollout
+    ? `, rollout ${rollout.index} (seed ${rollout.seed}, fires: ${rollout.fire.join(", ") || "none"})`
+    : "";
+  return {
+    path: end.path ?? "simulation",
+    message: `Run ${runIndex} (seed ${seed})${trial} failed at step ${end.step} after ${stepsRun} completed steps: ${end.message}`,
+    failure: { ...context, step: end.step },
+  };
 }
 
 /** Prepare a run that advances one step per `step()` call. */
@@ -255,9 +284,7 @@ class SteppedRun implements Run {
       this.current = next.state;
       record = next.record;
     } catch (error) {
-      // A formula that cannot be evaluated (say, a division the model allows
-      // but the state makes impossible) ends the run with the reason.
-      this.trace.end = { reason: "error", step, message: (error as Error).message };
+      this.trace.end = stepError(error, step);
       return null;
     }
     this.trace.steps.push(record);

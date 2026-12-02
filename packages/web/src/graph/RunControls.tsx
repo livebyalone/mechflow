@@ -136,11 +136,12 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
         </div>
       )}
       {end && (
-        <span data-testid="run-end" style={muted}>
+        <span data-testid="run-end" role={end.reason === "error" ? "alert" : undefined}
+          style={end.reason === "error" ? errorText : muted}>
           {end.reason === "endCondition"
             ? `Ended at step ${end.step}: ${end.conditions.join(", ")}`
             : end.reason === "error"
-              ? `Stopped at step ${end.step}: ${end.message}`
+              ? `Failed at step ${end.step} (seed ${seed}): ${end.path ? `${end.path}: ` : ""}${end.message}`
               : `Finished at step ${end.step}`}
         </span>
       )}

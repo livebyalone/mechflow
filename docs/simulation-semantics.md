@@ -59,8 +59,8 @@ reason. Choices the papers leave open, which mechflow has to settle, are marked
   cannot start above its capacity; use an omitted capacity for no limit, not
   `.inf`. When modelling an indivisible stock with a fractional unit of
   account, choose a smaller integer unit. Fractional rates still use carry;
-  register values are not stocks. These are **input** checks, not a guarantee
-  that all sums during a run stay within the safe integer range.
+  register values are not stocks. These are **input** checks; see
+  [Runtime resource quantities](#runtime-resource-quantities) for step limits.
 - The model version remains `1`. A file that fails validation, including one
   with an unsupported version, is not loaded as an editable or runnable model.
   The YAML view and read APIs retain the original text and diagnostics for
@@ -226,6 +226,32 @@ A step runs these phases in order:
 6. **Modifiers and triggers.** Node modifiers are applied, and the trigger set
    for the next step is computed (see *State edges*).
 7. **Checks.** Invariants and end conditions are evaluated on the new state.
+
+## Runtime resource quantities
+
+Requested and offered whole units, settlements, per-pool and per-gate
+ledgers, converter input and output calculations, and the total in transit
+must remain safe integers. If one of these quantities exceeds the range,
+the run stops on that step with `end.reason: "error"` and a `simulation.*`
+diagnostic path. No state or record from the failed step is committed.
+
+Within phase 5, withdrawals and converter inputs are subtracted before the
+sum of deliveries is added. This gives the simultaneous result, without
+creating a possibly unsafe intermediate stock based on edge order. Capacity
+still uses the start-of-phase-4 stock, so outflows do not free room for
+other flows in that phase. A delayed delivery tests capacity when it arrives.
+
+The largest-remainder allocation uses exact integer quotients and remainders
+when its intermediate arithmetic exceeds the safe range. That does not fail a
+step when all the allocated quantities fit, and true ties still use the same
+seeded order. In all mode, a shortage still means no transfer, not a run error.
+
+Rates, multipliers and register formulas still use floating-point numbers;
+this is not an arbitrary-precision formula evaluator. Carry is kept separate
+from whole units during rounding. Effects check label shifts before they can
+overflow and silently become zero; signed whole node modifiers are summed
+before the capacity clamp. Negative or non-finite rate and multiplier values
+returned by a formula still follow the existing warning rule.
 
 ## Competing flows
 
@@ -463,11 +489,13 @@ overrides?, keepTraces? })` runs
 each run's seed, length and end reason; per pool and per register, the mean
 and p5/p25/p50/p75/p95 at every step from 0 (initial) to `steps`; and per pool,
 every run's final amount (sorted) with its spread, min and max. A run that
-ends early, at an end condition or on a formula error, keeps its last values
-for the remaining steps, so every step has one value per run. Quantiles
-interpolate linearly between order statistics. `keepTraces` also returns every
-run's full trace for the batch checks. Problems with the model or options are
-returned as errors, as with `simulate`.
+reaches an end condition early keeps its last values for the remaining steps.
+Quantiles interpolate linearly between order statistics. `keepTraces` returns
+every successful trace for batch checks. The batch stops at the **first**
+failed run and returns `{ ok: false, errors }`, without statistics or traces,
+even if earlier runs completed. A run failure reports a zero-based `runIndex`,
+its replay `seed`, failed `step`, `stepsRun` (committed steps) and a diagnostic.
+Model, option and step-0 errors also abort the batch.
 
 ## Trace
 
@@ -496,9 +524,12 @@ validate the model and the options first and return problems as
 register ID and cause, and no run or trace. `steps` must be a whole number from
 1 to 100,000 and `seed` a safe integer. The trace holds the seed, the initial
 amounts and registers, one record per step, every invariant violation with
-its step, and `end`: the step count was reached, an end condition held (named),
-or a formula failed to evaluate mid-run (with the message). A failed formula
-ends the run with the trace so far instead of discarding it.
+its step, and `end`: `steps` (count reached), `endCondition` (with names), or
+`error` (failed step, message, and a diagnostic path when known). A failed
+step does not commit a state or a step record. For compatibility, `simulate`'s
+`ok: true` means a trace exists, not that the run completed: a trace with
+`end.reason === "error"` is partial and only for diagnosis. The Web run
+controls and MCP `simulate` mark it as failed.
 
 **Decisions: strategies and overrides in a run** (docs/search-design.md,
 "Strategies" and "Parameters"). `simulate`, `createRun` and `monteCarlo` also

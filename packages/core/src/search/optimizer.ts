@@ -9,7 +9,7 @@ import type { Model, Objective, Strategy } from "../model/types.js";
 import { createEngine, type Engine } from "../sim/engine.js";
 import { spread } from "../sim/montecarlo.js";
 import { deriveSeed, createRng } from "../sim/rng.js";
-import { createRun, prepareModel } from "../sim/run.js";
+import { createRun, failedRunDiagnostic, prepareModel, stepError } from "../sim/run.js";
 import type { SimError, SimState, StepRecord, Trace } from "../sim/types.js";
 import { validateModel } from "../model/schema.js";
 import {
@@ -138,15 +138,24 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
         horizon,
         rollouts,
         seed: deriveSeed(gameSeed, run.run.state.step + 1),
+        game,
+        gameSeed,
         parameters,
       });
-      for (const id of chosen) {
+      if (!chosen.ok) return { ok: false, errors: [chosen.error] };
+      for (const id of chosen.fire) {
         run.run.fire(id);
         fires.set(id, fires.get(id)! + 1);
       }
       if (run.run.step() === null) break;
     }
-    measures.push(measureTrace(run.run.trace, resolved.resolved, steps, parameters));
+    const measure = measureTrace(run.run.trace, resolved.resolved, steps, parameters);
+    if (!measure.ok) {
+      return { ok: false, errors: [failedRunDiagnostic(measure.end, {
+        runIndex: game, seed: gameSeed, stepsRun: measure.stepsRun,
+      })] };
+    }
+    measures.push(measure.score);
     first ??= run.run.trace;
   }
   const { mean, p5, p50, p95 } = spread(measures);
@@ -248,8 +257,12 @@ interface Lookahead {
   rollouts: number;
   /** Seeds every rollout of this step, so a choice is reproducible. */
   seed: number;
+  game: number;
+  gameSeed: number;
   parameters: Record<string, number>;
 }
+
+type LookaheadScore = { ok: true; score: number } | { ok: false; error: SimError };
 
 /**
  * Pick up to `count` fires for the next step, one at a time: each round tries
@@ -262,30 +275,46 @@ function choose(
   actions: string[],
   count: number,
   look: Lookahead,
-): string[] {
+): { ok: true; fire: string[] } | { ok: false; error: SimError } {
+  const value = (fire: string[]): LookaheadScore => {
+    let total = 0;
+    for (let index = 0; index < look.rollouts; index++) {
+      const seed = deriveSeed(look.seed, index);
+      const measure = rollout(engine, state, fire, seed, look);
+      if (!measure.ok) {
+        return {
+          ok: false,
+          error: failedRunDiagnostic({ ...measure.end, step: state.step + measure.end.step }, {
+            runIndex: look.game,
+            seed: look.gameSeed,
+            stepsRun: state.step + measure.stepsRun,
+            rollout: { index, seed, fire },
+          }),
+        };
+      }
+      total += measure.score;
+    }
+    return { ok: true, score: oriented(total / look.rollouts, look.resolved.objective) };
+  };
   const chosen: string[] = [];
   for (let round = 0; round < count; round++) {
-    const value = (fire: string[]): number => {
-      let total = 0;
-      for (let r = 0; r < look.rollouts; r++) {
-        total += rollout(engine, state, fire, deriveSeed(look.seed, r), look);
-      }
-      return oriented(total / look.rollouts, look.resolved.objective);
-    };
-    let best = value(chosen);
+    const idle = value(chosen);
+    if (!idle.ok) return idle;
+    let best = idle.score;
     let pick: string | null = null;
     for (const id of actions) {
       if (chosen.includes(id)) continue;
-      const v = value([...chosen, id]);
-      if (v > best) {
-        best = v;
+      const candidate = value([...chosen, id]);
+      if (!candidate.ok) return candidate;
+      if (candidate.score > best) {
+        best = candidate.score;
         pick = id;
       }
     }
     if (pick === null) break;
     chosen.push(pick);
   }
-  return chosen;
+  return { ok: true, fire: chosen };
 }
 
 /** Play `fire` now, then `horizon - 1` steps of doing nothing; score the result. */
@@ -295,7 +324,7 @@ function rollout(
   fire: string[],
   seed: number,
   look: Lookahead,
-): number {
+): ReturnType<typeof measureTrace> {
   const rng = createRng(seed);
   const steps: StepRecord[] = [];
   let state = start;
@@ -304,9 +333,8 @@ function rollout(
     let next: { state: SimState; record: StepRecord };
     try {
       next = engine.step(state, rng, i === 0 && fire.length > 0 ? { fire } : {});
-    } catch {
-      // A formula that fails ahead ends the rollout where it is.
-      break;
+    } catch (error) {
+      return { ok: false, end: stepError(error, i + 1), stepsRun: steps.length };
     }
     state = next.state;
     steps.push(next.record);

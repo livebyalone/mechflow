@@ -7,7 +7,7 @@
 
 import type { Model } from "../model/types.js";
 import { deriveSeed } from "./rng.js";
-import { simulate, type RunOptions } from "./run.js";
+import { failedRunDiagnostic, simulate, type RunOptions } from "./run.js";
 import type { RunEnd, SimError, Trace } from "./types.js";
 
 /** The most runs one batch may take. */
@@ -83,9 +83,19 @@ export function monteCarlo(model: Model, options: MonteCarloOptions): MonteCarlo
       ...(options.parameters ? { parameters: options.parameters } : {}),
       ...(options.overrides ? { overrides: options.overrides } : {}),
     });
-    // Model and option problems are the same for every run.
-    if (!result.ok) return { ok: false, errors: result.errors };
-    traces.push(result.trace);
+    if (!result.ok) return result;
+    const { trace } = result;
+    if (trace.end?.reason === "error") {
+      return {
+        ok: false,
+        errors: [failedRunDiagnostic(trace.end, {
+          runIndex: i,
+          seed: trace.seed,
+          stepsRun: trace.steps.length,
+        })],
+      };
+    }
+    traces.push(trace);
   }
 
   const first = traces[0]!;

@@ -14,6 +14,7 @@
 import { evaluate, references, type EvalContext } from "../formula/evaluate.js";
 import { parseFormula, type Expr } from "../formula/parser.js";
 import type { Activation, FlowAct, FlowMode, GateNode, Model } from "../model/types.js";
+import { addQuantity, checkedInteger, checkedShift } from "./quantity.js";
 import type { Rng } from "./rng.js";
 import type {
   EngineOptions,
@@ -105,8 +106,8 @@ export interface Engine {
   /** The state at step 0. Register evaluation can throw; callers needing diagnostics use `createRun`. */
   initialState(rng: Rng): SimState;
   /**
-   * Advance `state` by one step. `state` is left untouched. Throws if `input`
-   * fires a node that is not interactive.
+   * Advance `state` by one step without mutating it. An invalid fire, formula
+   * error, or resource overflow throws before a new state is returned.
    */
   step(state: SimState, rng: Rng, input?: StepInput): { state: SimState; record: StepRecord };
 }
@@ -129,6 +130,15 @@ const GROUP_ORDER: readonly GroupKey[] = ["pull-all", "pull-any", "push-all", "p
  * fractions such as 1/3 + 1/3 + 1/3 count as a whole resource.
  */
 const CARRY_EPSILON = 1e-9;
+
+/** Keep sub-unit carry separate so adding it to a large integer cannot erase it. */
+function roundWithCarry(value: number, carry: number, field: string, id: string) {
+  const integer = Math.trunc(value);
+  const fraction = value - integer + carry;
+  const positive = integer > 0 || (integer === 0 && fraction >= 0);
+  const units = positive ? Math.floor(fraction + CARRY_EPSILON) : Math.ceil(fraction - CARRY_EPSILON);
+  return { whole: checkedInteger(integer + units, field, id), carry: fraction - units };
+}
 
 /** Code-unit order, independent of locale. */
 function byId(a: string, b: string): number {
@@ -541,12 +551,17 @@ class StepEngine implements Engine {
     };
     const capacityLoss = new Map<string, number>();
     const lose = (pool: string, amount: number): void => {
-      if (amount > 0) capacityLoss.set(pool, (capacityLoss.get(pool) ?? 0) + amount);
+      if (amount > 0) addQuantity(capacityLoss, pool, amount, "capacityLoss");
     };
 
     // Phase 1: arrivals from delays and last step's converters.
     const due = prev.inTransit.filter((t) => t.arrivesAtStep <= step);
     const inTransit: Transit[] = prev.inTransit.filter((t) => t.arrivesAtStep > step);
+    const sendLater = (via: string, to: string, delay: number, amount: number): void => {
+      if (amount === 0) return;
+      const arrivesAtStep = checkedInteger(step + delay, "delay", via);
+      inTransit.push({ via, to, arrivesAtStep, amount });
+    };
     const gateInbox = new Map<string, number>();
     const arrivals = this.arrive(due, amounts, gateInbox, lose);
 
@@ -630,10 +645,9 @@ class StepEngine implements Engine {
             warn,
           )
         : 1;
-      labelShift.set(
-        modifier.to,
-        (labelShift.get(modifier.to) ?? 0) + modifier.sign * multiplier * self,
-      );
+      const delta = checkedShift(modifier.sign * multiplier * self, modifier.id);
+      const shift = checkedShift((labelShift.get(modifier.to) ?? 0) + delta, modifier.to);
+      labelShift.set(modifier.to, shift);
     }
 
     // Phase 4: flow groups. Each edge is driven at most once per step: by its
@@ -671,13 +685,15 @@ class StepEngine implements Engine {
       const base = edge.rate
         ? evaluateAt(edge.rate, ctx, `edge "${edge.id}" rate`)
         : edge.fallbackRate;
-      const shift =
+      const shift = checkedShift(
         (this.nodes.get(edge.from)!.kind === "source" ? (labelShift.get(edge.from) ?? 0) : 0) +
-        (this.nodes.get(edge.to)!.kind === "drain" ? (labelShift.get(edge.to) ?? 0) : 0);
+        (this.nodes.get(edge.to)!.kind === "drain" ? (labelShift.get(edge.to) ?? 0) : 0),
+        edge.id,
+      );
       const rate = sanitize(base + shift, "rate", edge.id, warn);
-      const total = rate + (carry[edge.id] ?? 0);
-      const want = Math.floor(total + CARRY_EPSILON);
-      carry[edge.id] = Math.max(0, total - want);
+      const rounded = roundWithCarry(rate, carry[edge.id] ?? 0, "wanted", edge.id);
+      const want = rounded.whole;
+      carry[edge.id] = Math.max(0, rounded.carry);
       const multiplier = edge.multiplier
         ? sanitize(
             evaluateAt(edge.multiplier, ctx, `edge "${edge.id}" multiplier`),
@@ -707,7 +723,7 @@ class StepEngine implements Engine {
     for (const d of driven) {
       if (d.edge.delay === 0 && this.nodes.get(d.edge.to)!.kind === "gate") {
         const arrived = flows.arrived.get(d.edge.id) ?? 0;
-        gateInbox.set(d.edge.to, (gateInbox.get(d.edge.to) ?? 0) + arrived);
+        addQuantity(gateInbox, d.edge.to, arrived, "gateInbox");
       }
     }
     const gateLoss = new Map<string, number>();
@@ -730,68 +746,55 @@ class StepEngine implements Engine {
               warn,
             )
           : 1;
-        const sent = Math.floor(moved * multiplier);
+        const sent = checkedInteger(Math.floor(moved * multiplier), "offered", out.id);
         const target = this.nodes.get(out.to)!;
         let arrived = sent;
         if (out.delay > 0) {
-          if (sent > 0)
-            inTransit.push({
-              via: out.id,
-              to: out.to,
-              arrivesAtStep: step + out.delay,
-              amount: sent,
-            });
+          sendLater(out.id, out.to, out.delay, sent);
         } else if (target.kind === "gate") {
-          gateInbox.set(out.to, (gateInbox.get(out.to) ?? 0) + sent);
+          addQuantity(gateInbox, out.to, sent, "gateInbox");
         } else {
           arrived = Math.min(sent, flows.space(out.to));
           flows.fill(out.to, arrived);
-          lost += sent - arrived;
+          lost = checkedInteger(lost + (sent - arrived), "gateLoss", gate);
         }
         routed.set(out.id, { moved, arrived });
       });
       if (lost > 0) gateLoss.set(gate, lost);
     }
 
-    // Phase 5: commit every move of the step at once.
+    // Phase 5: commit every move at once. Apply all withdrawals before adding
+    // deliveries; an intermediate sum must not depend on the edge id order.
+    const deliveries = new Map<string, number>();
     for (const d of driven) {
       const moved = flows.moved.get(d.edge.id) ?? 0;
       const arrived = flows.arrived.get(d.edge.id) ?? 0;
       if (this.nodes.get(d.edge.from)!.kind === "pool") amounts[d.edge.from]! -= moved;
       const to = this.nodes.get(d.edge.to)!;
       if (d.edge.delay > 0) {
-        if (arrived > 0) {
-          inTransit.push({
-            via: d.edge.id,
-            to: to.id,
-            arrivesAtStep: step + d.edge.delay,
-            amount: arrived,
-          });
-        }
+        sendLater(d.edge.id, to.id, d.edge.delay, arrived);
       } else if (to.kind === "pool") {
-        amounts[to.id]! += arrived;
+        addQuantity(deliveries, to.id, arrived, "deliveries");
       }
     }
     for (const [pool, amount] of flows.consumed) amounts[pool]! -= amount;
     for (const converter of activeConverters) {
       const times = activations.get(converter.id) ?? 0;
-      const shift = labelShift.get(converter.id) ?? 0;
-      for (const output of converter.outputs) {
-        const { pool } = output;
-        const amount = Math.max(0, Math.floor(output.amount + shift + CARRY_EPSILON));
-        if (times * amount > 0) {
-          inTransit.push({
-            via: converter.id,
-            to: pool,
-            arrivesAtStep: step + 1,
-            amount: times * amount,
-          });
-        }
+      if (times === 0) continue;
+      const shift = Math.floor((labelShift.get(converter.id) ?? 0) + CARRY_EPSILON);
+      for (const { pool, amount } of converter.outputs) {
+        const produced = times * Math.max(0, amount + shift);
+        sendLater(converter.id, pool, 1, checkedInteger(produced, `converterOutputs.${converter.id}`, pool));
       }
     }
     for (const [edge, { arrived }] of routed) {
       const out = this.edges.find((e) => e.id === edge)!;
-      if (out.delay === 0 && this.nodes.get(out.to)!.kind === "pool") amounts[out.to]! += arrived;
+      if (out.delay === 0 && this.nodes.get(out.to)!.kind === "pool") {
+        addQuantity(deliveries, out.to, arrived, "deliveries");
+      }
+    }
+    for (const [pool, amount] of deliveries) {
+      amounts[pool] = checkedInteger(amounts[pool]! + amount, "amounts", pool);
     }
     inTransit.sort(
       (a, b) => a.arrivesAtStep - b.arrivesAtStep || byId(a.via, b.via) || byId(a.to, b.to),
@@ -800,7 +803,7 @@ class StepEngine implements Engine {
     // Phase 6: node modifiers change their target by the source's change over
     // phases 1 to 5, scaled, keeping the fraction for later steps. Changes to
     // one pool are summed, then clamped to [0, capacity].
-    const change = new Map<string, number>();
+    const change = new Map<string, number | bigint>();
     for (const modifier of this.stateEdges.nodeModifiers) {
       const before = prev.amounts[modifier.from] ?? prev.registers[modifier.from] ?? 0;
       const delta = value(modifier.from) - before;
@@ -816,17 +819,23 @@ class StepEngine implements Engine {
             warn,
           )
         : 1;
-      const total = modifier.sign * multiplier * delta + (carry[modifier.id] ?? 0);
-      const whole = Math.sign(total) * Math.floor(Math.abs(total) + CARRY_EPSILON);
-      carry[modifier.id] = total - whole;
-      change.set(modifier.to, (change.get(modifier.to) ?? 0) + whole);
+      const scaled = modifier.sign * multiplier * delta;
+      const rounded = roundWithCarry(scaled, carry[modifier.id] ?? 0, "modifiers", modifier.id);
+      carry[modifier.id] = rounded.carry;
+      const previous = change.get(modifier.to) ?? 0;
+      const sum = typeof previous === "number" ? previous + rounded.whole : NaN;
+      // Opposing modifiers may cancel an intermediate sum outside the safe range.
+      const exact = Number.isSafeInteger(sum) ? sum : BigInt(previous) + BigInt(rounded.whole);
+      change.set(modifier.to, exact);
     }
     const modified: Record<string, number> = {};
     for (const pool of [...change.keys()].sort(byId)) {
       const capacity = this.nodes.get(pool)!.capacity ?? Infinity;
-      const next = Math.min(capacity, Math.max(0, amounts[pool]! + change.get(pool)!));
-      if (next !== amounts[pool]) modified[pool] = next - amounts[pool]!;
-      amounts[pool] = next;
+      const before = amounts[pool]!;
+      const shift = checkedInteger(Number(change.get(pool)!), "modifierTotal", pool);
+      const delta = Math.min(capacity - before, Math.max(-before, shift));
+      amounts[pool] = checkedInteger(before + delta, "amounts", pool);
+      if (delta !== 0) modified[pool] = delta;
     }
 
     // A trigger fires when its source acted in full: it was active and every
@@ -893,7 +902,7 @@ class StepEngine implements Engine {
       modified,
       triggered,
       gateLoss: sortedRecord(Object.fromEntries(gateLoss)),
-      inTransit: inTransit.reduce((sum, t) => sum + t.amount, 0),
+      inTransit: inTransit.reduce((sum, t) => checkedInteger(sum + t.amount, "inTransit"), 0),
       invariantViolations,
       ended,
       warnings,
@@ -912,10 +921,9 @@ class StepEngine implements Engine {
   }
 
   /**
-   * Phase 1: deliver resources that are due. Several arrivals at one full
-   * pool share its room in proportion; the excess is a capacity loss.
-   * Arrivals at a gate join that gate's input for this step. Returns what
-   * each pool received.
+   * Phase 1: deliver resources that are due. Only the total a pool accepts
+   * is observed, so arrivals fill its room and the excess is a capacity loss.
+   * Arrivals at a gate join that gate's input for this step.
    */
   private arrive(
     due: Transit[],
@@ -924,14 +932,13 @@ class StepEngine implements Engine {
     lose: (pool: string, amount: number) => void,
   ): Map<string, number> {
     const received = new Map<string, number>();
-    const byTarget = new Map<string, Transit[]>();
-    for (const t of due) byTarget.set(t.to, [...(byTarget.get(t.to) ?? []), t]);
+    const byTarget = new Map<string, number>();
+    for (const t of due) addQuantity(byTarget, t.to, t.amount, "arrivals");
     for (const to of [...byTarget.keys()].sort(byId)) {
-      const list = byTarget.get(to)!;
       const node = this.nodes.get(to);
-      const total = list.reduce((sum, t) => sum + t.amount, 0);
+      const total = byTarget.get(to)!;
       if (node?.kind === "gate") {
-        gateInbox.set(to, (gateInbox.get(to) ?? 0) + total);
+        addQuantity(gateInbox, to, total, "gateInbox");
         continue;
       }
       if (node?.kind !== "pool") {
@@ -941,12 +948,8 @@ class StepEngine implements Engine {
       }
       const room =
         node.capacity === undefined ? Infinity : Math.max(0, node.capacity - amounts[to]!);
-      const accepted = share(
-        room,
-        list.map((t) => t.amount),
-        (a, b) => byId(list[a]!.via, list[b]!.via) || a - b,
-      ).reduce((sum, n) => sum + n, 0);
-      amounts[to]! += accepted;
+      const accepted = Math.min(room, total);
+      amounts[to] = checkedInteger(amounts[to]! + accepted, "amounts", to);
       received.set(to, accepted);
       lose(to, total - accepted);
     }
@@ -977,6 +980,7 @@ class StepEngine implements Engine {
     });
     const counts = outputs.map(() => 0);
     const total = weights.reduce((sum, w) => sum + w, 0);
+    if (!Number.isFinite(total)) throw new Error(`gate "${gate}" total weight must be finite`);
     if (total <= 0) return counts;
     if (mode === "random") {
       for (let n = 0; n < count; n++) {
@@ -1152,16 +1156,16 @@ class FlowLedger {
 
   consume(pool: string, amount: number): void {
     this.take(pool, amount);
-    this.consumed.set(pool, (this.consumed.get(pool) ?? 0) + amount);
+    addQuantity(this.consumed, pool, amount, "consumed");
   }
 
   record(edge: string, moved: number, arrived: number): void {
-    this.moved.set(edge, (this.moved.get(edge) ?? 0) + moved);
-    this.arrived.set(edge, (this.arrived.get(edge) ?? 0) + arrived);
+    addQuantity(this.moved, edge, moved, "moved");
+    addQuantity(this.arrived, edge, arrived, "arrived");
   }
 
   lose(pool: string, amount: number): void {
-    if (amount > 0) this.capacityLoss.set(pool, (this.capacityLoss.get(pool) ?? 0) + amount);
+    if (amount > 0) addQuantity(this.capacityLoss, pool, amount, "capacityLoss");
   }
 }
 
@@ -1188,33 +1192,35 @@ function resolveAll(
   for (const unit of units) {
     if (unit.converter) {
       const need = new Map<string, number>();
-      for (const { pool, amount } of unit.converter.inputs)
-        need.set(pool, (need.get(pool) ?? 0) + amount);
-      let times = 0;
-      while (
-        times < unit.converter.maxActivations &&
-        [...need].every(([pool, amount]) => amount <= flows.supply(pool))
-      ) {
-        for (const [pool, amount] of need) flows.consume(pool, amount);
-        times++;
+      for (const { pool, amount } of unit.converter.inputs) {
+        addQuantity(need, pool, amount, `converterInputs.${unit.id}`);
       }
+      // The same inputs are withdrawn on each activation; nothing can refill
+      // them during this converter's turn.
+      let times = unit.converter.maxActivations;
+      for (const [pool, amount] of need) {
+        if (amount > 0) times = Math.min(times, Math.floor(flows.supply(pool) / amount));
+      }
+      checkedInteger(times, "activations", unit.id);
+      for (const [pool, amount] of need) flows.consume(pool, times * amount);
       activations.set(unit.id, times);
       if (times === 0) failed.push(unit.id);
       continue;
     }
     const need = new Map<string, number>();
-    const fill = new Map<FlowEdge, number>();
-    for (const d of unit.edges) {
-      need.set(d.edge.from, (need.get(d.edge.from) ?? 0) + d.want);
-      fill.set(d.edge, Math.floor(d.want * d.multiplier));
-    }
     const roomNeeded = new Map<string, number>();
-    for (const [edge, amount] of fill) {
-      if (edge.delay === 0) roomNeeded.set(edge.to, (roomNeeded.get(edge.to) ?? 0) + amount);
+    const fill = new Map<FlowEdge, number>();
+    let fits = true;
+    for (const { edge, want, multiplier } of unit.edges) {
+      const offered = checkedInteger(Math.floor(want * multiplier), "offered", edge.id);
+      fill.set(edge, offered);
+      if (
+        !reserve(need, edge.from, flows.supply(edge.from), want) ||
+        (edge.delay === 0 && !reserve(roomNeeded, edge.to, flows.space(edge.to), offered))
+      ) {
+        fits = false;
+      }
     }
-    const fits =
-      [...need].every(([id, amount]) => amount <= flows.supply(id)) &&
-      [...roomNeeded].every(([id, amount]) => amount <= flows.space(id));
     if (!fits) {
       failed.push(unit.id);
       for (const d of unit.edges) flows.record(d.edge.id, 0, 0);
@@ -1225,6 +1231,15 @@ function resolveAll(
     for (const d of unit.edges) flows.record(d.edge.id, d.want, fill.get(d.edge)!);
   }
   return failed;
+}
+
+/** Compare within a real bound before adding, so a shortage is not an overflow. */
+function reserve(used: Map<string, number>, id: string, limit: number, amount: number): boolean {
+  if (limit === Infinity) return true;
+  const prior = used.get(id) ?? 0;
+  if (amount > limit - prior) return false;
+  used.set(id, prior + amount);
+  return true;
 }
 
 /**
@@ -1251,7 +1266,9 @@ function resolveAny(members: Driven[], flows: FlowLedger): void {
   for (const group of groupBy(members, (d) =>
     d.edge.delay > 0 ? `\u0000${d.edge.id}` : d.edge.to,
   )) {
-    const offered = group.map((d) => Math.floor(take.get(d)! * d.multiplier));
+    const offered = group.map((d) =>
+      checkedInteger(Math.floor(take.get(d)! * d.multiplier), "offered", d.edge.id),
+    );
     const accepted = share(flows.spaceFor(group[0]!.edge), offered, tie(group));
     group.forEach((d, i) => {
       let moved = take.get(d)!;
@@ -1279,14 +1296,39 @@ function groupBy(items: Driven[], key: (d: Driven) => string): Driven[][] {
  * gets their demand. Equal remainders go in `tie` order (by index).
  */
 function share(total: number, demands: number[], tie: (a: number, b: number) => number): number[] {
-  const sum = demands.reduce((s, d) => s + d, 0);
+  if (total === Infinity) return demands.slice();
+  if (total === 0) return demands.map(() => 0);
+  let sum = 0;
+  let largest = 0;
+  for (const d of demands) {
+    sum += d;
+    largest = Math.max(largest, d);
+  }
   if (sum <= total) return demands.slice();
-  const shares = demands.map((d) => Math.floor((total * d) / sum));
-  const remainders = demands.map((d) => (total * d) % sum);
+
+  // The allocation fits the available safe quantity even when its internal
+  // demand sum or total × demand needs a wider integer.
+  let quotas: { units: number; remainder: number | bigint }[];
+  if (Number.isSafeInteger(sum) && Number.isSafeInteger(total * largest)) {
+    quotas = demands.map((d) => {
+      const numerator = total * d;
+      return { units: Math.floor(numerator / sum), remainder: numerator % sum };
+    });
+  } else {
+    const supply = BigInt(total);
+    const divisor = demands.reduce((n, d) => n + BigInt(d), 0n);
+    quotas = demands.map((d) => {
+      const numerator = supply * BigInt(d);
+      return { units: Number(numerator / divisor), remainder: numerator % divisor };
+    });
+  }
+  const shares = quotas.map((q) => q.units);
   let left = total - shares.reduce((s, x) => s + x, 0);
-  const order = demands
-    .map((_, i) => i)
-    .sort((a, b) => remainders[b]! - remainders[a]! || tie(a, b));
+  const order = demands.map((_, i) => i).sort((a, b) => {
+    const x = quotas[a]!.remainder;
+    const y = quotas[b]!.remainder;
+    return x > y ? -1 : x < y ? 1 : tie(a, b);
+  });
   for (const i of order) {
     if (left === 0) break;
     shares[i]!++;

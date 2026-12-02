@@ -109,8 +109,12 @@ export function registerSimulateTool(server: McpServer, modelsRoot: string): voi
         }
         const result = simulate(model, { seed, steps, ...(interactive ? { interactive } : {}) });
         if (!result.ok) return jsonResult({ path: rel, errors: result.errors }, true);
-        if (detail === "full") return jsonResult({ path: rel, ...result.trace });
-        return jsonResult({ path: rel, ...summarizeTrace(result.trace, pools) });
+        const { trace } = result;
+        const failed = trace.end?.reason === "error";
+        const data = detail === "full"
+          ? { ...trace, ...(failed ? { stepsRun: trace.steps.length } : {}) }
+          : summarizeTrace(trace, pools);
+        return jsonResult({ path: rel, ...data }, failed);
       } catch (err) {
         return handleError(err);
       }

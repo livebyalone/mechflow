@@ -122,6 +122,30 @@ describe("search panel", () => {
     );
   });
 
+  it("does not leave an earlier ranking visible after a failed search", async () => {
+    const model: Model = {
+      version: 1,
+      name: "Failed search",
+      properties: [],
+      subsystems: [],
+      invariants: [],
+      nodes: [
+        { id: "s", kind: "source", name: "S", rate: 1 },
+        { id: "p", kind: "pool", name: "P", start: 0 },
+      ],
+      edges: [{ id: "pay", kind: "flow", from: "s", to: "p", rate: "dice(1, 1 - p)" }],
+      objectives: [{ id: "wealth", description: "Wealth", expr: "p", measure: "final", sense: "max" }],
+    };
+    render(<SearchPanel model={model} />);
+    fireEvent.change(screen.getByTestId("search-steps"), { target: { value: "1" } });
+    fireEvent.click(screen.getByTestId("search-run"));
+    await screen.findByTestId("search-results");
+    fireEvent.change(screen.getByTestId("search-steps"), { target: { value: "2" } });
+    fireEvent.click(screen.getByTestId("search-run"));
+    expect((await screen.findByTestId("search-error")).textContent).toMatch(/seed \d+\) failed at step 2/);
+    expect(screen.queryByTestId("search-results")).toBeNull();
+  });
+
   it("cancels a running search", async () => {
     const model = example("combo");
     render(<SearchPanel model={model} />);

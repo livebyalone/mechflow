@@ -1,4 +1,4 @@
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -157,6 +157,36 @@ describe("search tools", () => {
     expect(body.report.specialists[0]).toMatchObject({
       label: "focus:jeweller",
       dependsOn: "max(price)",
+    });
+  });
+
+  it("reports a failed rollout without an optimiser report", async () => {
+    writeFileSync(path.join(root, "rollout.yaml"), `version: 1
+name: Failed rollout
+properties: []
+subsystems: []
+nodes:
+  - { id: s, kind: source, name: S, rate: 1 }
+  - { id: p, kind: pool, name: P, start: 0 }
+edges:
+  - { id: pay, kind: flow, from: s, to: p, rate: "dice(1, 1 - p)" }
+objectives:
+  - { id: stock, description: Stock, expr: p, measure: final, sense: max }
+`);
+    const { body, isError } = await call("optimize_player", {
+      path: "rollout.yaml", objective: "stock", seed: 1, steps: 1, runs: 1, horizon: 2, rollouts: 1,
+    });
+    expect(isError).toBe(true);
+    expect(body).toEqual({
+      path: "rollout.yaml",
+      errors: [{
+        path: "simulation",
+        message: expect.stringContaining('edge "pay" rate'),
+        failure: {
+          runIndex: 0, seed: 1580013426, step: 2, stepsRun: 1,
+          rollout: { index: 0, seed: expect.any(Number), fire: [] },
+        },
+      }],
     });
   });
 

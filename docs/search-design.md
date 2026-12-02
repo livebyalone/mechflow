@@ -171,7 +171,10 @@ The measures:
 A candidate's **score** is the mean of the measure over a Monte Carlo batch,
 using `runs` runs with seeds derived as in milestone 2. Its spread (p5, p50 and
 p95) is reported alongside, and the robustness analysis uses it. A search with
-no objective, or one naming an unknown objective, is an error.
+no objective, or one naming an unknown objective, is an error. A failed game
+or trial rollout aborts the whole search, as does an objective that throws or
+returns a non-finite value. No partial trace is scored, and no ranking is
+returned. A normal early end condition still holds its last values.
 
 ### Evaluations and budgets
 

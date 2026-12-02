@@ -85,6 +85,30 @@ describe("monteCarlo", () => {
     expect(result.finals.pot!.values).toHaveLength(20);
   });
 
+  it("rejects the whole batch when a later seeded run fails (B19b)", () => {
+    const model: Model = {
+      ...dice,
+      edges: [{ id: "roll", kind: "flow", from: "s", to: "pot", rate: "dice(1, 2 - pot)" }],
+    };
+    const first = simulate(model, { seed: 1580013426, steps: 2 });
+    expect(first).toMatchObject({ ok: true, trace: { end: { reason: "steps", step: 2 } } });
+
+    const result = monteCarlo(model, { seed: 1, runs: 4, steps: 2, keepTraces: true });
+    expect(result).toEqual({
+      ok: false,
+      errors: [{
+        path: "simulation",
+        message: expect.stringContaining('dice requires at least 1 side'),
+        failure: { runIndex: 1, seed: 140556409, step: 2, stepsRun: 1 },
+      }],
+    });
+    if (result.ok) throw new Error("batch must not return statistics");
+    const replay = simulate(model, { seed: result.errors[0]!.failure!.seed, steps: 2 });
+    if (!replay.ok) throw new Error("replay must retain the partial trace");
+    expect(replay.trace.steps.map((s) => s.amounts.pot)).toEqual([2]);
+    expect(replay.trace.end).toMatchObject({ reason: "error", step: 2 });
+  });
+
   it("returns errors as data", () => {
     expect(monteCarlo(dice, { seed: 1, runs: 0, steps: 5 })).toMatchObject({
       ok: false,

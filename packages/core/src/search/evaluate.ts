@@ -10,7 +10,8 @@ import { evaluate, parseFormula, references, type Expr } from "../formula/index.
 import type { Model, Objective } from "../model/types.js";
 import { monteCarlo, spread, valuesAt, type MonteCarloResult } from "../sim/montecarlo.js";
 import { createRng } from "../sim/rng.js";
-import type { SimError, Trace } from "../sim/types.js";
+import { failedRunDiagnostic } from "../sim/run.js";
+import type { FailedRunEnd, SimError, Trace } from "../sim/types.js";
 import { DEFAULT_RUNS, type Candidate } from "./types.js";
 
 export interface EvaluateOptions {
@@ -106,39 +107,70 @@ export function evaluateCandidate(
   const parameters: Record<string, number> = {};
   for (const p of model.parameters ?? [])
     parameters[p.id] = candidate.parameters?.[p.id] ?? p.value;
-  const perRun = batch.result.traces!.map((trace) =>
-    measureTrace(trace, resolved.resolved, options.steps, parameters),
-  );
+  const perRun: number[] = [];
+  for (const [runIndex, trace] of batch.result.traces!.entries()) {
+    const measure = measureTrace(trace, resolved.resolved, options.steps, parameters);
+    if (!measure.ok) {
+      return { ok: false, errors: [failedRunDiagnostic(measure.end, {
+        runIndex, seed: trace.seed, stepsRun: measure.stepsRun,
+      })] };
+    }
+    perRun.push(measure.score);
+  }
   const { mean, p5, p50, p95 } = spread(perRun);
   return { ok: true, evaluation: { score: mean, p5, p50, p95, perRun, batch: batch.result } };
 }
 
+type MeasureResult =
+  | { ok: true; score: number }
+  | { ok: false; end: FailedRunEnd; stepsRun: number };
+
 /**
- * One run's value of the objective's measure over `steps` steps. A run that
- * ended early holds its last values; `endStep` scores `steps + 1` for a run
- * that never ended.
+ * Score only a non-failed trace. A run that reached an end condition early
+ * holds its last values; `endStep` scores `steps + 1` if none was reached.
  */
 export function measureTrace(
   trace: Trace,
   { objective, expr }: ResolvedObjective,
   steps: number,
   parameters: Record<string, number>,
-): number {
+): MeasureResult {
+  if (trace.end?.reason === "error") {
+    return { ok: false, end: trace.end, stepsRun: trace.steps.length };
+  }
   if (objective.measure === "endStep") {
-    return trace.end?.reason === "endCondition" ? trace.end.step : steps + 1;
+    const score = trace.end?.reason === "endCondition" ? trace.end.step : steps + 1;
+    return { ok: true, score };
   }
   // A dice roll in an objective is drawn from the run's own seed, so the
   // score stays reproducible.
   const rng = createRng(trace.seed);
   const at = (step: number): number => {
     const { amounts, registers } = valuesAt(trace, step);
-    return evaluate(expr!, {
+    const value = evaluate(expr!, {
       lookup: (id) => amounts[id] ?? registers[id] ?? parameters[id] ?? 0,
       rng: () => rng.next(),
     });
+    if (!Number.isFinite(value)) throw new Error("objective value must be finite");
+    return value;
   };
-  if (objective.measure === "final") return at(steps);
-  let total = 0;
-  for (let step = 1; step <= steps; step++) total += at(step);
-  return total / steps;
+  let step = steps;
+  try {
+    if (objective.measure === "final") return { ok: true, score: at(step) };
+    let total = 0;
+    for (step = 1; step <= steps; step++) {
+      total += at(step);
+      if (!Number.isFinite(total)) throw new Error("objective sum must be finite");
+    }
+    return { ok: true, score: total / steps };
+  } catch (error) {
+    return {
+      ok: false,
+      end: {
+        reason: "error", step, path: "options.objective.expr",
+        message: error instanceof Error ? error.message : String(error),
+      },
+      stepsRun: trace.steps.length,
+    };
+  }
 }

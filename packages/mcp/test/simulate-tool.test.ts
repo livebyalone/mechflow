@@ -132,6 +132,27 @@ edges: []
     });
   });
 
+  it.each(["summary", "full"] as const)("marks a partial %s trace as an error", async (detail) => {
+    writeFileSync(path.join(root, "partial.yaml"), `version: 1
+name: Partial run
+properties: []
+subsystems: []
+nodes:
+  - { id: s, kind: source, name: S, rate: 1 }
+  - { id: p, kind: pool, name: P, start: 0 }
+edges:
+  - { id: pay, kind: flow, from: s, to: p, rate: "dice(1, 1 - p)" }
+`);
+    const { body, isError } = await call({ path: "partial.yaml", seed: 42, steps: 2, detail });
+    expect(isError).toBe(true);
+    expect(body).toMatchObject({
+      seed: 42,
+      stepsRun: 1,
+      end: { reason: "error", step: 2, message: expect.stringContaining('edge "pay" rate') },
+      steps: [{ step: 1 }],
+    });
+  });
+
   it("reports a missing file and an invalid model cleanly", async () => {
     expect((await call({ path: "nope.yaml", seed: 1, steps: 1 })).isError).toBe(true);
     writeFileSync(path.join(root, "bad.yaml"), "version: 1\nname: ''\n");

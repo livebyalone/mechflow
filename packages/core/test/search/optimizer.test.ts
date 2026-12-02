@@ -59,6 +59,55 @@ describe("optimiser player", () => {
     expect(report.intended).toEqual([]);
   });
 
+  function payingModel(rate: string): Model {
+    return {
+      version: 1,
+      name: "Failing search",
+      properties: [],
+      subsystems: [],
+      invariants: [],
+      nodes: [
+        { id: "s", kind: "source", name: "S", rate: 1 },
+        { id: "p", kind: "pool", name: "P", start: 0 },
+      ],
+      edges: [{ id: "pay", kind: "flow", from: "s", to: "p", rate }],
+      objectives: [{ id: "wealth", description: "Wealth", expr: "p", measure: "final", sense: "max" }],
+    };
+  }
+
+  it("rejects the search when the actual game fails after viable lookahead", () => {
+    const model = payingModel("dice(1, dice(1, 2) - 1)");
+    // For search seed 6, the single rollout's first die is 2 but the actual
+    // game's first die is 1, so only the game tries to roll a zero-sided die.
+    expect(optimizePlayer(model, { ...options, seed: 6, steps: 1, horizon: 1, rollouts: 1 })).toEqual({
+      ok: false,
+      errors: [{
+        path: "simulation",
+        message: expect.stringContaining('edge "pay" rate'),
+        failure: { runIndex: 0, seed: 1672766504, step: 1, stepsRun: 0 },
+      }],
+    });
+  });
+
+  it("rejects the search when an engine step in lookahead fails", () => {
+    const model = payingModel("dice(1, 1 - p)");
+    // A one-step game itself ends normally; a two-step lookahead does not.
+    expect(simulate(model, { seed: 1, steps: 1 })).toMatchObject({
+      ok: true, trace: { end: { reason: "steps", step: 1 } },
+    });
+    expect(optimizePlayer(model, { ...options, steps: 1, horizon: 2, rollouts: 1 })).toEqual({
+      ok: false,
+      errors: [{
+        path: "simulation",
+        message: expect.stringContaining('edge "pay" rate'),
+        failure: {
+          runIndex: 0, seed: 1580013426, step: 2, stepsRun: 1,
+          rollout: { index: 0, seed: expect.any(Number), fire: [] },
+        },
+      }],
+    });
+  });
+
   it("refuses work that does not fit the budget", () => {
     const result = optimizePlayer(example("exploit"), { ...options, maxEvaluations: 20 });
     expect(result.ok).toBe(false);

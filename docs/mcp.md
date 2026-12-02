@@ -134,9 +134,11 @@ not a pool is an error. A step summary lists only what happened in that step:
 `failed` all-mode nodes, `fired` interactive nodes, `triggered` nodes,
 `capacityLoss` and `gateLoss` totals, `invariantViolations` and `ended`
 conditions. `end.reason` is `steps`, `endCondition` (with the `conditions`)
-or `error`, when a formula could not be evaluated mid-run (with the
-`message`). `detail: "full"` returns the complete trace instead: every edge's
-wanted, moved and arrived amounts in every step, and `pools` is ignored.
+or `error` (with the failed step and `message`). `detail: "full"` returns the
+full trace instead: every edge's wanted, moved and arrived amounts in every
+committed step, and `pools` is ignored. A failure during either kind of run
+response sets MCP `isError: true` and retains the partial trace and `stepsRun`
+for diagnosis. Step-0 failures return diagnostics without a trace.
 
 ### The search tools
 
@@ -152,7 +154,11 @@ The five search tools run the analyses in
 - `maxEvaluations`: the most evaluations to spend (default 500).
 - `detail`: `"summary"` (the default) or `"full"`, the whole report.
 
-Each returns `{ path, findings, report, evaluationsUsed }`. The findings use
+On success each returns `{ path, findings, report, evaluationsUsed }`. If any
+run or optimiser rollout fails, the tool returns `{ path, errors }` with
+`isError: true` and no report. Each runtime diagnostic includes `failure`
+with the zero-based `runIndex`, replay `seed`, failed `step`, `stepsRun`, and
+for lookahead, the rollout's index, seed and attempted fires. The findings use
 the shared Finding shape, and their `data` carries what is needed to replay
 them with `simulate`: the seed, and the setting or strategy. Tool-specific
 options:

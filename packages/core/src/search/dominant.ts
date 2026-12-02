@@ -142,10 +142,10 @@ export function dominantCombinations(model: Model, options: DominantOptions): Do
   score([]);
   const exhaustive = 1 + countSubsets(ids.length, k) <= budget.max;
   if (exhaustive) {
-    for (const set of subsets(ids, k)) score(set);
+    for (const set of subsets(ids, k)) if (!score(set)) break;
   } else {
     // Singles first: synergy needs every member's gain alone.
-    for (const id of ids) score([id]);
+    for (const id of ids) if (!score([id])) break;
     // Then random sets of 2..k members, until half the remaining budget...
     const rng = createRng(options.seed);
     const sampleUntil = budget.used + Math.floor(budget.remaining / 2);

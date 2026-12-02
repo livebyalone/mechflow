@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createEngine } from "../../src/sim/engine.js";
 import { createRng } from "../../src/sim/rng.js";
+import { simulate } from "../../src/sim/run.js";
 import type { StepRecord } from "../../src/sim/types.js";
 import type { Edge, GateNode, Model, Node } from "../../src/model/types.js";
 
@@ -136,6 +137,24 @@ describe("converters", () => {
     const [, second] = run(m, 2);
     expect(second!.arrivals).toEqual({ bars: 2 });
     expect(second!.capacityLoss).toEqual({ bars: 1 });
+  });
+
+  it.each([
+    {
+      label: "combined inputs",
+      input: converter("smelt", [["ore", 2 ** 52], ["ore", 2 ** 52]], [["bars", 1]]),
+      path: "simulation.converterInputs.smelt.ore",
+    },
+    {
+      label: "output multiplied by activations",
+      input: converter("smelt", [["ore", 1]], [["bars", 2 ** 52]], { maxActivationsPerStep: 2 }),
+      path: "simulation.converterOutputs.smelt.bars",
+    },
+  ])("does not commit a step with unsafe $label", ({ input, path }) => {
+    const m = model([pool("ore", Number.MAX_SAFE_INTEGER), pool("bars", 0), input], []);
+    expect(simulate(m, { seed: 1, steps: 1 })).toMatchObject({
+      ok: true, trace: { steps: [], end: { reason: "error", step: 1, path } },
+    });
   });
 
   it("rejects converters it cannot simulate", () => {
