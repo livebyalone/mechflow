@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unzipSync, zipSync } from "fflate";
@@ -71,8 +71,9 @@ it("removes staging without publishing if the final rename fails", () => {
 it("retries when a model returns after the directory snapshot", () => {
   const root = mkdtempSync(join(tmpdir(), "mechflow-archive-race-"));
   try {
-    race.directory = join(root, "Game");
-    mkdirSync(race.directory);
+    const game = join(root, "Game");
+    mkdirSync(game);
+    race.directory = realpathSync.native(game);
     race.source = join(race.directory, "model.yaml");
     race.staged = join(race.directory, ".model.yaml.tmp-999-abcdef");
     race.restored = false;

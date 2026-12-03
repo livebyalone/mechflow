@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -16,12 +16,13 @@ afterEach(() => {
 });
 
 describe("resolveWithin", () => {
-  it("resolves a simple relative path inside the root", () => {
-    expect(resolveWithin(root, "hub-spoke.yaml")).toBe(path.resolve(root, "hub-spoke.yaml"));
+  // The runner's temp directory can be spelled with a Windows short name.
+  it("resolves a simple relative path inside the canonical root", () => {
+    expect(resolveWithin(root, "hub-spoke.yaml")).toBe(path.join(realpathSync.native(root), "hub-spoke.yaml"));
   });
 
-  it("resolves nested paths inside the root", () => {
-    expect(resolveWithin(root, "models/sub/a.yaml")).toBe(path.resolve(root, "models/sub/a.yaml"));
+  it("resolves nested paths inside the canonical root", () => {
+    expect(resolveWithin(root, "models/sub/a.yaml")).toBe(path.join(realpathSync.native(root), "models/sub/a.yaml"));
   });
 
   it("rejects dot segments instead of reinterpreting them", () => {
