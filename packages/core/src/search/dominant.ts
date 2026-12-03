@@ -8,9 +8,9 @@ import type { Finding } from "../analysis/types.js";
 import type { Model, Objective, Strategy } from "../model/types.js";
 import { createRng } from "../sim/rng.js";
 import type { SimError } from "../sim/types.js";
-import { Budget } from "./budget.js";
+import { Budget, checkSearchWork, invalidSearchOption, resolveSearchBudget, searchResult } from "./budget.js";
 import { evaluateCandidate, oriented, resolveObjective } from "./evaluate.js";
-import { DEFAULT_MAX_EVALUATIONS, type SearchOptions, type SearchResult } from "./types.js";
+import type { SearchOptions, SearchResult } from "./types.js";
 
 export interface DominantOptions extends SearchOptions {
   /** Largest set size; default 3. */
@@ -80,49 +80,81 @@ function interactiveIds(model: Model): string[] {
 /** Every set of `ids` with 1 to `k` members, smaller sets first. */
 function* subsets(ids: readonly string[], k: number): Generator<string[]> {
   for (let size = 1; size <= k; size++) {
-    const pick = (start: number, chosen: string[]): string[][] =>
-      chosen.length === size
-        ? [chosen]
-        : ids.slice(start).flatMap((id, i) => pick(start + i + 1, [...chosen, id]));
+    function* pick(start: number, chosen: string[]): Generator<string[]> {
+      if (chosen.length === size) { yield chosen; return; }
+      for (let i = start; i <= ids.length - (size - chosen.length); i++) {
+        yield* pick(i + 1, [...chosen, ids[i]!]);
+      }
+    }
     yield* pick(0, []);
   }
 }
 
-function countSubsets(n: number, k: number): number {
-  let total = 0;
-  let choose = 1;
-  for (let size = 1; size <= k; size++) {
-    choose = (choose * (n - size + 1)) / size;
-    total += choose;
+interface DominantCount {
+  exhaustive: boolean;
+  /** Exact for exhaustive search; a conservative reservation for sampled search. */
+  evaluations: number;
+}
+
+/** Count without enumerating sets or computing huge binomial coefficients. */
+export function countDominantEvaluations(n: number, k: number, maxEvaluations: number): DominantCount {
+  const maximum = BigInt(maxEvaluations);
+  let evaluations = 1n;
+  let choose = 1n;
+  for (let size = 1; size <= Math.min(n, k); size++) {
+    choose = (choose * BigInt(n - size + 1)) / BigInt(size);
+    evaluations += choose;
+    if (evaluations > maximum) return { exhaustive: false, evaluations: maxEvaluations };
   }
-  return Math.round(total);
+  return { exhaustive: true, evaluations: Number(evaluations) };
+}
+
+/** Plan and validate the requested subset before enumerating any candidates. */
+export function planDominantCombinations(
+  model: Model,
+  options: Pick<DominantOptions, "k" | "nodes">,
+  maxEvaluations: number,
+): { ok: true; plan: DominantCount & { ids: string[]; k: number } } | { ok: false; errors: SimError[] } {
+  const all = interactiveIds(model);
+  const available = new Set(all);
+  const unknown = (options.nodes ?? []).filter((id) => !available.has(id));
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      errors: unknown.map((id) => ({ path: "options.nodes", message: `"${id}" is not an interactive node` })),
+    };
+  }
+  if (options.k !== undefined && !(Number.isSafeInteger(options.k) && options.k >= 1)) {
+    return { ok: false, errors: [{ path: "options.k", message: "k must be a whole number of at least 1" }] };
+  }
+  const ids = options.nodes ? [...new Set(options.nodes)].sort() : all;
+  const k = Math.min(options.k ?? DOMINANT_DEFAULTS.k, ids.length);
+  return { ok: true, plan: { ...countDominantEvaluations(ids.length, k, maxEvaluations), ids, k } };
 }
 
 export function dominantCombinations(model: Model, options: DominantOptions): DominantResult {
   const resolved = resolveObjective(model, options.objective);
   if (!resolved.ok) return resolved;
   const objective = resolved.resolved.objective;
-  const { minSynergy, minMargin } = { ...DOMINANT_DEFAULTS, ...options };
-  const all = interactiveIds(model);
-  const unknown = (options.nodes ?? []).filter((id) => !all.includes(id));
-  if (unknown.length > 0) {
-    return {
-      ok: false,
-      errors: unknown.map((id) => ({
-        path: "options.nodes",
-        message: `"${id}" is not an interactive node`,
-      })),
-    };
-  }
-  const ids = options.nodes ? [...new Set(options.nodes)].sort() : all;
-  const k = Math.min(options.k ?? DOMINANT_DEFAULTS.k, ids.length);
-  const budget = new Budget(options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS);
+  const { minSynergy = DOMINANT_DEFAULTS.minSynergy, minMargin = DOMINANT_DEFAULTS.minMargin } = options;
+  if (!Number.isFinite(minSynergy) || minSynergy <= 0) return invalidSearchOption("minSynergy", "minSynergy must be positive and finite");
+  if (!Number.isFinite(minMargin) || minMargin < 0) return invalidSearchOption("minMargin", "minMargin must be nonnegative and finite");
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, maxEvaluations } = resolvedBudget.budget;
+  const planned = planDominantCombinations(model, options, maxEvaluations);
+  if (!planned.ok) return planned;
+  const { exhaustive, ids, k } = planned.plan;
+  const workErrors = checkSearchWork(planned.plan.evaluations, runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
+  const budget = new Budget(planned.plan.evaluations);
 
   const scored = new Map<string, Omit<RankedSet, "gain" | "synergy">>();
   let failure: SimError[] | null = null;
   /** Score a set (or the baseline, for []); false if the budget is spent. */
   const score = (nodes: string[]): boolean => {
-    const key = [...nodes].sort().join("+");
+    const sorted = [...nodes].sort();
+    const key = JSON.stringify(sorted);
     if (scored.has(key)) return true;
     if (failure || !budget.take()) return false;
     const result = evaluateCandidate(
@@ -135,17 +167,16 @@ export function dominantCombinations(model: Model, options: DominantOptions): Do
       return false;
     }
     const { score: s, p5, p50, p95 } = result.evaluation;
-    scored.set(key, { nodes: [...nodes].sort(), score: s, p5, p50, p95 });
+    scored.set(key, { nodes: sorted, score: s, p5, p50, p95 });
     return true;
   };
 
   score([]);
-  const exhaustive = 1 + countSubsets(ids.length, k) <= budget.max;
   if (exhaustive) {
-    for (const set of subsets(ids, k)) score(set);
+    for (const set of subsets(ids, k)) if (!score(set)) break;
   } else {
     // Singles first: synergy needs every member's gain alone.
-    for (const id of ids) score([id]);
+    for (const id of ids) if (!score([id])) break;
     // Then random sets of 2..k members, until half the remaining budget...
     const rng = createRng(options.seed);
     const sampleUntil = budget.used + Math.floor(budget.remaining / 2);
@@ -168,7 +199,7 @@ export function dominantCombinations(model: Model, options: DominantOptions): Do
         improved = false;
         for (const neighbour of neighbours(current.nodes, ids, k)) {
           if (!score(neighbour)) break;
-          const candidate = scored.get([...neighbour].sort().join("+"))!;
+          const candidate = scored.get(JSON.stringify([...neighbour].sort()))!;
           if (oriented(candidate.score, objective) > oriented(current.score, objective)) {
             current = candidate;
             improved = true;
@@ -180,7 +211,7 @@ export function dominantCombinations(model: Model, options: DominantOptions): Do
   }
   if (failure) return { ok: false, errors: failure };
 
-  const baseline = scored.get("")!;
+  const baseline = scored.get("[]")!;
   const gainOf = (s: { score: number }): number =>
     oriented(s.score, objective) - oriented(baseline.score, objective);
   const ranked: RankedSet[] = [...scored.values()]
@@ -189,7 +220,7 @@ export function dominantCombinations(model: Model, options: DominantOptions): Do
       const gain = gainOf(s);
       let synergy: number | null = null;
       if (s.nodes.length > 1) {
-        const singles = s.nodes.map((id) => scored.get(id));
+        const singles = s.nodes.map((id) => scored.get(JSON.stringify([id])));
         const sum = singles.every(Boolean)
           ? singles.reduce((t, single) => t + gainOf(single!), 0)
           : 0;
@@ -244,29 +275,22 @@ export function dominantCombinations(model: Model, options: DominantOptions): Do
   const { score: bs, p5, p50, p95 } = baseline;
   return {
     ok: true,
-    result: {
-      findings,
-      report: {
-        objective,
-        mode: exhaustive ? "exhaustive" : "sampled",
-        baseline: { score: bs, p5, p50, p95 },
-        ranked,
-      },
-      evaluationsUsed: budget.used,
-    },
+    result: searchResult<DominantReport>(resolvedBudget.budget, planned.plan.evaluations, budget.used, {
+      objective, mode: exhaustive ? "exhaustive" : "sampled", baseline: { score: bs, p5, p50, p95 }, ranked,
+    }, findings, !exhaustive),
   };
 }
 
 /** Sets one swap away from `nodes`: one member added, removed or replaced. */
-function neighbours(nodes: string[], ids: string[], k: number): string[][] {
-  const out: string[][] = [];
-  const outside = ids.filter((id) => !nodes.includes(id));
-  if (nodes.length < k) for (const id of outside) out.push([...nodes, id]);
-  if (nodes.length > 1) for (const id of nodes) out.push(nodes.filter((n) => n !== id));
+function* neighbours(nodes: string[], ids: string[], k: number): Generator<string[]> {
+  const inside = new Set(nodes);
+  const outside = ids.filter((id) => !inside.has(id));
+  if (nodes.length < k) for (const id of outside) yield [...nodes, id];
+  if (nodes.length > 1) for (const id of nodes) yield nodes.filter((n) => n !== id);
   for (const id of nodes) {
-    for (const other of outside) out.push([...nodes.filter((n) => n !== id), other]);
+    const kept = nodes.filter((n) => n !== id);
+    for (const other of outside) yield [...kept, other];
   }
-  return out;
 }
 
 function round(value: number): number {

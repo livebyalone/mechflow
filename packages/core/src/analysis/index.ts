@@ -7,12 +7,14 @@
 export { buildGraphIndex, adjacencyFor, simpleCycles, stronglyConnectedComponents, subsystemOf } from "./graph.js";
 export type { AnalysisIndex } from "./types.js";
 export { CHECKS, analyzeModel, hashModel } from "./report.js";
+export { MAX_ANALYSIS_WORK } from "./work.js";
 export type {
+  AnalysisOptions,
   Report,
   ReportSummary,
   ReportSummaryByCheck,
 } from "./report.js";
-export type { Check, Finding, Severity } from "./types.js";
+export type { Check, Finding, FindingEvidence, Severity } from "./types.js";
 export { feedbackLoopsCheck } from "./feedback-loops.js";
 export { infiniteLoopsCheck } from "./infinite-loops.js";
 export { ghostEdgesCheck, findGhostEdges } from "./ghost-edges.js";

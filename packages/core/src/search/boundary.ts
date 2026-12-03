@@ -9,14 +9,10 @@ import type { Finding, Severity } from "../analysis/types.js";
 import type { Model, Strategy } from "../model/types.js";
 import { simulationChecks } from "../sim/checks/index.js";
 import type { SimError } from "../sim/types.js";
-import { Budget } from "./budget.js";
+import { OVERRIDE_PATH } from "../sim/run.js";
+import { Budget, checkSearchWork, invalidSearchOption, resolveSearchBudget, searchResult } from "./budget.js";
 import { evaluateCandidate } from "./evaluate.js";
-import {
-  DEFAULT_MAX_EVALUATIONS,
-  type Candidate,
-  type SearchOptions,
-  type SearchResult,
-} from "./types.js";
+import type { Candidate, SearchOptions, SearchResult } from "./types.js";
 
 /** A field override knob: `path` as in the run option `overrides`. */
 export interface FieldKnob {
@@ -107,6 +103,28 @@ export function knobsOf(model: Model, fields: readonly FieldKnob[] = []): Knob[]
   ];
 }
 
+export function validateFieldKnobs(model: Model, fields: readonly FieldKnob[] = []): SimError[] {
+  if (fields.length === 0) return [];
+  const nodes = new Map(model.nodes.map((node) => [node.id, node]));
+  const seen = new Set<string>();
+  const errors: SimError[] = [];
+  for (const [i, knob] of fields.entries()) {
+    const field = OVERRIDE_PATH.exec(knob.path);
+    const node = field ? nodes.get(field[1]!) : undefined;
+    const pool = node?.kind === "pool" && field?.[2] !== "rate";
+    const rate = (node?.kind === "source" || node?.kind === "drain") && field?.[2] === "rate";
+    const path = `options.fields[${i}]`;
+    if (!pool && !rate) errors.push({ path, message: "field must name an overridable pool start/capacity or source/drain rate" });
+    else if (seen.has(knob.path)) errors.push({ path, message: "field paths must be unique" });
+    else if (!Number.isFinite(knob.min) || !Number.isFinite(knob.max) || knob.min < 0 || knob.min > knob.max ||
+        (pool && (!Number.isSafeInteger(knob.min) || !Number.isSafeInteger(knob.max)))) {
+      errors.push({ path, message: "field requires 0 <= min <= max, with finite values (safe integers for pools)" });
+    }
+    seen.add(knob.path);
+  }
+  return errors;
+}
+
 /**
  * The settings to try, defaults first, without duplicates. With `singles`,
  * only the defaults and each knob alone at its min and max.
@@ -165,17 +183,29 @@ interface Problem {
 }
 
 export function boundarySweep(model: Model, options: BoundaryOptions): BoundaryResult {
-  const knobs = knobsOf(model, options.fields);
-  const strategy = options.strategy ?? stackEverything(model);
-  const budget = new Budget(options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS);
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, maxEvaluations } = resolvedBudget.budget;
+  const fieldErrors = validateFieldKnobs(model, options.fields);
+  if (fieldErrors.length) return { ok: false, errors: fieldErrors };
   const explodeAt = options.explodeAt ?? 1e9;
   const explodeFactor = options.explodeFactor ?? 10;
+  for (const [key, value] of Object.entries({ explodeAt, explodeFactor })) {
+    if (!Number.isFinite(value) || value < 0) return invalidSearchOption(key, `${key} must be a finite nonnegative number`);
+  }
+  const knobs = knobsOf(model, options.fields);
+  const strategy = options.strategy ?? stackEverything(model);
+  const plannedSettings = settingsFor(knobs);
+  const planned = Math.min(maxEvaluations, plannedSettings.length);
+  const workErrors = checkSearchWork(planned, runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
+  const budget = new Budget(planned);
 
   const settings: BoundarySetting[] = [];
   const skipped: string[] = [];
   const problemsAt = new Map<string, Map<string, Problem>>();
   let defaultFinals: Record<string, number> = {};
-  for (const setting of settingsFor(knobs)) {
+  for (const setting of plannedSettings) {
     if (!budget.take()) {
       skipped.push(setting.label);
       continue;
@@ -279,10 +309,7 @@ export function boundarySweep(model: Model, options: BoundaryOptions): BoundaryR
 
   return {
     ok: true,
-    result: {
-      findings,
-      report: { strategy: strategy ?? null, knobs, settings, skipped },
-      evaluationsUsed: budget.used,
-    },
+    result: searchResult(resolvedBudget.budget, planned, budget.used,
+      { strategy: strategy ?? null, knobs, settings, skipped }, findings, skipped.length > 0),
   };
 }

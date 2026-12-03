@@ -1,6 +1,7 @@
 import type { EdgeKind, Polarity } from "../model/types.js";
 import { adjacencyFor, simpleCycles, subsystemOf } from "./graph.js";
 import type { Check, Finding } from "./types.js";
+import { analysisMeter } from "./work.js";
 
 const KINDS: EdgeKind[] = ["flow", "state", "interaction"];
 
@@ -16,18 +17,20 @@ function edgeBetween(
 export const feedbackLoopsCheck: Check = {
   id: "feedback-loops",
   name: "Signed feedback loops",
-  run(model, index) {
+  run(model, index, work = analysisMeter().scope()) {
+    if (!work.take(1 + model.edges.length)) return [];
     const adj = adjacencyFor(index, KINDS);
-    const cycles = simpleCycles(adj);
-    const balancingNodeSets = new Set<string>();
+    const cycles = simpleCycles(adj, 50, work);
+    const balancingNodes = new Set<string>();
+    const classified: { cycle: string[]; sign: ReturnType<typeof cycleSign> }[] = [];
     for (const cycle of cycles) {
-      if (cycleSign(cycle, index, KINDS) === "balancing") {
-        balancingNodeSets.add(cycle.join(","));
-      }
+      if (!work.take(cycle.length * (model.edges.length + 1))) break;
+      const sign = cycleSign(cycle, index, KINDS);
+      classified.push({ cycle, sign });
+      if (sign === "balancing") for (const id of cycle) balancingNodes.add(id);
     }
     const findings: Finding[] = [];
-    for (const cycle of cycles) {
-      const sign = cycleSign(cycle, index, KINDS);
+    for (const { cycle, sign } of classified) {
       const subsys = new Set<string>();
       for (const nodeId of cycle) {
         const s = subsystemOf(index, nodeId);
@@ -37,9 +40,7 @@ export const feedbackLoopsCheck: Check = {
       const crossSubsystem = subsystems.length > 1;
       const nodes = cycle.slice().sort();
       const id = `feedback-loops:${nodes.join(",")}`;
-      const sharesBalancing = cycle.some((nodeId) =>
-        Array.from(balancingNodeSets).some((key) => key.split(",").includes(nodeId)),
-      );
+      const sharesBalancing = cycle.some((nodeId) => balancingNodes.has(nodeId));
       let severity: "info" | "warning" | "error" = "info";
       if (sign === "balancing") {
         severity = "info";

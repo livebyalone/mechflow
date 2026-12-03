@@ -15,42 +15,13 @@ Conventions for anyone, human or agent, changing this repository. See
 
 ## Model editing protocol (concurrent edits)
 
-The browser and the MCP agent can edit the same model file. To avoid
-silently clobbering a remote edit, the server uses HTTP `If-Match`:
+**Model writes:** Read the [model file contract](docs/model-files.md#conditional-writes)
+when changing HTTP, MCP, or editor writes. Create only at a vacant name;
+update only against the version the caller reviewed. On conflict, re-read
+and review; do not auto-replay edits or attach a newer hash to a stale draft.
 
-- `GET /api/models/<path>` returns `{ yaml, model, errors, hash }`, where
-  `hash` is `sha1` of the YAML text (see `packages/server/src/hash.ts`); the
-  editor stores it as the If-Match for its next save.
-- `PUT /api/models/<path>` accepts an `If-Match` header. Matching hash ->
-  writes (200, returns the new `hash`). Changed-on-disk hash -> **409** with
-  `{ conflict: true, loaded, hash, yaml }` (the server's current YAML). A
-  missing `If-Match` writes unconditionally (backward compatible). Invalid
-  input 422s before the hash is checked.
-- The PUT body is YAML text by default. A client that cannot write YAML (an
-  engine plugin, say) can instead send `content-type: application/json` with
-  `{ "model": <the model object GET returned> }`; the server serializes it
-  with `serializeModelYaml` and then validates and writes it exactly like a
-  YAML body. Malformed JSON or a missing `model` 400s.
-- The watcher (`packages/server/src/watch.ts`) emits the same `hash` on
-  `model-changed`, so a live-updated browser keeps a valid If-Match.
-- Client helper `packages/web/src/api/models.ts`: `fetchModel` + `saveModel`,
-  which throws a `ConflictError` (carrying `remoteYaml`) on a 409.
-- Every writer goes through `packages/files` (`@mechflow/files`). The server's
-  If-Match PUT and the MCP read-modify-write tools (`updateModelFile`) use
-  `compareAndSwapFileSync`: it moves the current file aside with `rename`,
-  checks its hash, and publishes with `link` (never replacing a file another
-  writer created meanwhile), so the check and the write are atomic across
-  processes with no lock files. The file is briefly absent during a swap, so
-  read model files with `readModelText` / `isModelFileSync`, which retry
-  through that window; a plain `readFileSync` or `stat` can see a spurious
-  ENOENT. `write_model` stays an unconditional overwrite. A writer that
-  crashes mid-swap leaves the model only as `.<name>.aside-<pid>-<uuid>`;
-  those readers, model listings and export restore such a file once it is
-  stale (`recoverStaleModel` / `recoverStaleModels`). Anything else that moves
-  a model aside must use `asidePath`, not `tempPath`, so it can be recovered.
-
-**Browser behaviour on a 409:** if the editor has **no unsaved edits**, it
-applies the server's current YAML and notifies the user; if it **has unsaved
-edits**, it shows a banner offering **Reload** (take remote) or **Overwrite**
-(keep local, re-PUT). Neither side is ever lost silently.
+**Model I/O:** Use `@mechflow/files` for path checks and model publication.
+Read with `readModelText` / `isModelFileSync` to tolerate a brief swap window.
+Use `asidePath`, not `tempPath`, when staging committed bytes so stale-swap
+recovery can restore them.
 

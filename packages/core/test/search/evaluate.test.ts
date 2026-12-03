@@ -98,6 +98,21 @@ describe("evaluateCandidate", () => {
     expect(score(inline, { parameters: { pay: 3 } })).toEqual(Array(10).fill(30));
   });
 
+  it.each(["dice(1,0)", "1/0"])("rejects an unusable objective score: %s", (expr) => {
+    const result = evaluateCandidate(model(), {}, {
+      ...base,
+      objective: { id: "bad", description: "Bad", expr, measure: "final", sense: "max" },
+    });
+    expect(result).toEqual({
+      ok: false,
+      errors: [{
+        path: "options.objective.expr",
+        message: expect.stringContaining("failed at step 5"),
+        failure: { runIndex: 0, seed: expect.any(Number), step: 5, stepsRun: 5 },
+      }],
+    });
+  });
+
   it("returns errors for unknown or broken objectives and bad candidates", () => {
     const errors = (objective: EvaluateOptions["objective"], candidate = {}) => {
       const result = evaluateCandidate(model(), candidate, { ...base, objective });

@@ -13,12 +13,12 @@ export {
   type PatchOperation,
 } from "./patch.js";
 export {
-  ModelConflictError,
+  ModelWriteError,
   PathEscapeError,
   readModelFile,
   resolveWithin,
   updateModelFile,
-  writeModelFileAtomic,
+  writeModelFile,
 } from "./paths.js";
 
 export const PACKAGE = "@mechflow/mcp";

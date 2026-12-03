@@ -5,20 +5,36 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
         with:
-          version: 9.15.0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: node --version
+      - run: pnpm --version
+      - run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
       - run: pnpm -r build
       - run: pnpm -r typecheck
       - run: pnpm -r lint
-      - run: pnpm -r test
+      - name: Tests (including B/C and model I/O regressions)
+        run: pnpm -r --workspace-concurrency=1 run test --minWorkers=1 --maxWorkers=2
+      - name: Built MCP CLI smoke
+        run: node Tools/ci-mcp-smoke.mjs
+      - name: Built model preview contract
+        run: pnpm exec vitest run Tools/test/preview-model.test.mjs --minWorkers=1 --maxWorkers=2

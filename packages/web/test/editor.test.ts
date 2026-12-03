@@ -70,6 +70,12 @@ function fakeFetch(...responses: FakeResponse[]): typeof fetch {
   };
 }
 
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 function loadTestModel(): void {
   useEditorStore.getState().load("m.yaml", makeModel(), "hash-1");
 }
@@ -299,6 +305,101 @@ describe("save", () => {
     // Success clears dirty and refreshes the hash.
     expect(useEditorStore.getState().dirty).toBe(false);
     expect(useEditorStore.getState().hash).toBe("hash-2");
+  });
+
+  it("keeps edits made during save and advances only their saved base", async () => {
+    const firstResponse = deferred<FakeResponse>();
+    const firstFetch = vi.fn(() => firstResponse.promise) as unknown as typeof fetch;
+
+    loadTestModel();
+    useEditorStore.getState().addNode(gate("g1", "G1"));
+    const submitted = serializeModelYaml(useEditorStore.getState().model!);
+    const firstSave = useEditorStore.getState().save(firstFetch);
+
+    useEditorStore.getState().addNode(gate("g2", "G2"));
+    const continued = useEditorStore.getState().model;
+    const undoDepth = useEditorStore.getState().undoStack.length;
+    firstResponse.resolve(fakeResponse(200, { ok: true, model: {}, hash: "hash-2" }));
+    await firstSave;
+
+    expect(firstFetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(firstFetch).mock.calls[0]![1]?.body).toBe(submitted);
+    expect(useEditorStore.getState()).toMatchObject({
+      model: continued,
+      hash: "hash-2",
+      dirty: true,
+    });
+    expect(useEditorStore.getState().undoStack).toHaveLength(undoDepth);
+
+    const secondFetch = fakeFetch(
+      fakeResponse(200, { ok: true, model: {}, hash: "hash-3" }),
+    ) as unknown as typeof fetch;
+    await useEditorStore.getState().save(secondFetch);
+    const secondCall = (secondFetch as unknown as { calls: Array<{ init: RequestInit }> }).calls[0]!;
+    expect((secondCall.init.headers as Record<string, string>)["if-match"]).toBe("hash-2");
+    expect(secondCall.init.body).toBe(serializeModelYaml(continued!));
+    expect(useEditorStore.getState()).toMatchObject({ hash: "hash-3", dirty: false });
+    expect(useEditorStore.getState().undoStack).toHaveLength(undoDepth);
+  });
+
+  it("ignores a late success from an earlier A → B → A edit session", async () => {
+    const response = deferred<FakeResponse>();
+    const fetchImpl = vi.fn(() => response.promise) as unknown as typeof fetch;
+    loadTestModel();
+    useEditorStore.getState().addNode(gate("old", "Old request"));
+    const oldSave = useEditorStore.getState().save(fetchImpl);
+
+    useEditorStore.getState().load("other.yaml", makeModel(), "other-hash");
+    const reopened = { ...makeModel(), name: "New A" };
+    useEditorStore.getState().load("m.yaml", reopened, "new-a-hash");
+    useEditorStore.getState().addNode(gate("new", "New draft"));
+    const currentModel = useEditorStore.getState().model;
+    const undoDepth = useEditorStore.getState().undoStack.length;
+
+    response.resolve(fakeResponse(200, { ok: true, model: {}, hash: "old-save-hash" }));
+    await oldSave;
+    expect(useEditorStore.getState()).toMatchObject({
+      path: "m.yaml",
+      model: currentModel,
+      hash: "new-a-hash",
+      dirty: true,
+    });
+    expect(useEditorStore.getState().undoStack).toHaveLength(undoDepth);
+  });
+
+  it("does not let a late conflict change an earlier session's replacement", async () => {
+    const response = deferred<FakeResponse>();
+    const fetchImpl = vi.fn(() => response.promise) as unknown as typeof fetch;
+    loadTestModel();
+    useEditorStore.getState().addNode(gate("old", "Old request"));
+    const oldSave = useEditorStore.getState().save(fetchImpl);
+
+    useEditorStore.getState().load("other.yaml", makeModel(), "other-hash");
+    useEditorStore.getState().load("m.yaml", makeModel(), "new-a-hash");
+    response.resolve(fakeResponse(409, {
+      conflict: true, loaded: "hash-1", hash: "remote-hash", yaml: "name: Remote",
+    }));
+    await expect(oldSave).rejects.toBeInstanceOf(ConflictError);
+    expect(useEditorStore.getState()).toMatchObject({
+      path: "m.yaml", hash: "new-a-hash", dirty: false,
+    });
+  });
+
+  it("allows only one in-flight save per session without queuing another draft", async () => {
+    const response = deferred<FakeResponse>();
+    const firstFetch = vi.fn(() => response.promise) as unknown as typeof fetch;
+    const queuedFetch = fakeFetch(fakeResponse(200, { ok: true, hash: "queued" }));
+    loadTestModel();
+    useEditorStore.getState().addNode(gate("g1", "G1"));
+    const firstSave = useEditorStore.getState().save(firstFetch);
+    useEditorStore.getState().addNode(gate("g2", "G2"));
+
+    await useEditorStore.getState().save(queuedFetch);
+    expect(firstFetch).toHaveBeenCalledTimes(1);
+    expect((queuedFetch as unknown as { calls: unknown[] }).calls).toEqual([]);
+    response.resolve(fakeResponse(200, { ok: true, model: {}, hash: "hash-2" }));
+    await firstSave;
+    expect(useEditorStore.getState()).toMatchObject({ hash: "hash-2", dirty: true });
   });
 
   it("propagates ConflictError and leaves the model dirty on a 409", async () => {

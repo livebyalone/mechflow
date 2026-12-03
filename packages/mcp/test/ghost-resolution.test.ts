@@ -42,6 +42,10 @@ async function callTool(name: string, args: Record<string, unknown> = {}): Promi
   return { text, isError: Boolean(res.isError) };
 }
 
+async function currentHash(path: string): Promise<string> {
+  return (JSON.parse((await callTool("read_model", { path })).text) as { hash: string }).hash;
+}
+
 /** True if a ghost-edge result contains the pair (order-insensitive). */
 function hasPair(ghosts: Array<{ a: string; b: string }>, id1: string, id2: string): boolean {
   const want = [id1, id2].sort().join();
@@ -74,6 +78,7 @@ describe("mark_no_interaction", () => {
   it("silences the marked pair in list_ghost_edges", async () => {
     const marked = await callTool("mark_no_interaction", {
       path: "elements.yaml",
+      expectedHash: await currentHash("elements.yaml"),
       a: "fire",
       b: "water",
       reason: "Designed to be unrelated.",
@@ -87,8 +92,13 @@ describe("mark_no_interaction", () => {
   });
 
   it("is idempotent — marking the same pair twice keeps a single record", async () => {
-    const first = await callTool("mark_no_interaction", { path: "elements.yaml", a: "fire", b: "water", reason: "unrelated" });
-    const second = await callTool("mark_no_interaction", { path: "elements.yaml", a: "water", b: "fire", reason: "unrelated" });
+    const modelPath = "elements.yaml";
+    const first = await callTool("mark_no_interaction", {
+      path: modelPath, expectedHash: await currentHash(modelPath), a: "fire", b: "water", reason: "unrelated",
+    });
+    const second = await callTool("mark_no_interaction", {
+      path: modelPath, expectedHash: JSON.parse(first.text).hash, a: "water", b: "fire", reason: "unrelated",
+    });
     expect(first.isError).toBe(false);
     expect(second.isError).toBe(false);
 
@@ -100,7 +110,11 @@ describe("mark_no_interaction", () => {
   });
 
   it("preserves pre-existing noInteraction records", async () => {
-    await callTool("mark_no_interaction", { path: "elements.yaml", a: "fire", b: "water", reason: "unrelated" });
+    const modelPath = "elements.yaml";
+    const result = await callTool("mark_no_interaction", {
+      path: modelPath, expectedHash: await currentHash(modelPath), a: "fire", b: "water", reason: "unrelated",
+    });
+    expect(result.isError).toBe(false);
     const onDisk = readFileSync(path.join(root, "elements.yaml"), "utf8");
     const parsed = parseModelYaml(onDisk);
     if (!parsed.ok) throw new Error("model failed to parse");
@@ -110,8 +124,11 @@ describe("mark_no_interaction", () => {
 
   it("returns validation errors for an invalid model", async () => {
     writeFileSync(path.join(root, "bad.yaml"), INVALID_YAML);
-    const { isError } = await callTool("mark_no_interaction", { path: "bad.yaml", a: "x", b: "y", reason: "nope" });
+    const { text, isError } = await callTool("mark_no_interaction", {
+      path: "bad.yaml", expectedHash: await currentHash("bad.yaml"), a: "x", b: "y", reason: "nope",
+    });
     expect(isError).toBe(true);
+    expect(JSON.parse(text)).toMatchObject({ valid: false, written: false, errors: expect.any(Array) });
   });
 });
 
@@ -121,6 +138,7 @@ describe("add_interaction", () => {
       path: "elements.yaml",
       from: "fire",
       to: "water",
+      expectedHash: await currentHash("elements.yaml"),
       label: "ignites",
     });
     expect(isError).toBe(false);
@@ -131,6 +149,7 @@ describe("add_interaction", () => {
     expect(res.edge.to).toBe("water");
     expect(res.edge.label).toBe("ignites");
     expect(typeof res.edge.id).toBe("string");
+    expect(res.hash).toBe(await currentHash("elements.yaml"));
 
     // The edge is on disk with its generated id...
     const onDisk = readFileSync(path.join(root, "elements.yaml"), "utf8");
@@ -147,6 +166,7 @@ describe("add_interaction", () => {
       path: "elements.yaml",
       from: "fire",
       to: "water",
+      expectedHash: await currentHash("elements.yaml"),
       polarity: "-",
       strength: "modifier",
     });
@@ -160,13 +180,19 @@ describe("add_interaction", () => {
   });
 
   it("errors on an unknown endpoint", async () => {
-    const { isError } = await callTool("add_interaction", { path: "elements.yaml", from: "fire", to: "ghost" });
+    const { text, isError } = await callTool("add_interaction", {
+      path: "elements.yaml", expectedHash: await currentHash("elements.yaml"), from: "fire", to: "ghost",
+    });
     expect(isError).toBe(true);
+    expect(JSON.parse(text)).toMatchObject({ written: false, errors: expect.any(Array) });
   });
 
   it("returns validation errors for an invalid model", async () => {
     writeFileSync(path.join(root, "bad.yaml"), INVALID_YAML);
-    const { isError } = await callTool("add_interaction", { path: "bad.yaml", from: "x", to: "y" });
+    const { text, isError } = await callTool("add_interaction", {
+      path: "bad.yaml", expectedHash: await currentHash("bad.yaml"), from: "x", to: "y",
+    });
     expect(isError).toBe(true);
+    expect(JSON.parse(text)).toMatchObject({ valid: false, written: false, errors: expect.any(Array) });
   });
 });

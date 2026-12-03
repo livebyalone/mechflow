@@ -10,6 +10,7 @@ import { LineChart, OVERFLOW_COLOR, SERIES_COLORS, type Series } from "./LineCha
  */
 export function ChartPanel({ model }: { model: Model }): JSX.Element {
   const run = useRunStore((s) => (s.model === model ? s.run : null));
+  const end = useRunStore((s) => (s.model === model ? s.end : null));
   const record = useRunStore((s) => s.record);
   const batch = useRunStore((s) => (s.model === model ? s.batch : null));
   const batchError = useRunStore((s) => s.batchError);
@@ -79,18 +80,28 @@ export function ChartPanel({ model }: { model: Model }): JSX.Element {
         </span>
       </div>
 
-      {view === "run" &&
-        (run && run.trace.steps.length > 0 && record ? (
-          shown.length > 0 ? (
-            <LineChart title={`Pool amounts, seed ${run.trace.seed}`} series={runSeries} />
+      {view === "run" && (
+        <>
+          {end?.reason === "error" && (
+            <p data-testid="chart-run-failed" role="alert" style={errorText}>
+              Partial trace: failed at step {end.step}. {end.message}
+            </p>
+          )}
+          {run && run.trace.steps.length > 0 && record ? (
+            shown.length > 0 ? (
+              <LineChart title={`Pool amounts, seed ${run.trace.seed}`} series={runSeries} />
+            ) : (
+              <p style={muted}>No pools selected.</p>
+            )
           ) : (
-            <p style={muted}>No pools selected.</p>
-          )
-        ) : (
-          <p data-testid="chart-run-empty" style={muted}>
-            Step the model with the run controls on the graph to chart it.
-          </p>
-        ))}
+            <p data-testid="chart-run-empty" style={muted}>
+              {end?.reason === "error"
+                ? "No completed steps to plot."
+                : "Step the model with the run controls on the graph to chart it."}
+            </p>
+          )}
+        </>
+      )}
 
       {view === "batch" && (
         <>

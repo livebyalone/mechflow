@@ -265,6 +265,8 @@ export function updateModelCommand(patch: Partial<Model>, previous: Partial<Mode
 // --- Editor state ----------------------------------------------------------
 
 export interface EditorState {
+  /** Identity of this opening; changes on every load, including A → B → A. */
+  session: number;
   /** Repo-relative path of the model being edited, or null. */
   path: string | null;
   /** The editable model copy, or null when nothing is open. */
@@ -330,14 +332,25 @@ export interface EditorState {
    */
   scheduleAnalyze: () => void;
   /** Register the callback that receives re-analysis reports. */
-  setReportSink: (sink: (report: Report) => void) => void;
+  setReportSink: (sink: ((report: Report) => void) | undefined) => void;
 
   /** Serialize the current model and save it via the API (with If-Match). */
   save: (fetchImpl?: typeof fetch) => Promise<void>;
 
+  /** Apply an acknowledged YAML write only to the matching graph draft and base. */
+  acceptYamlSave: (
+    base: Pick<EditorState, "path" | "session" | "model" | "hash">,
+    saved: { model: Model; yaml: string; hash: string },
+  ) => void;
+
   /** Clear all state (tests). */
   reset: () => void;
 }
+
+/** Session and draft identities are independent of the model path. */
+let nextSession = 0;
+let draftRevision = 0;
+let activeSave: { session: number } | null = null;
 
 /** Pending analyze timer, shared across the store's lifetime. */
 let analyzeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -354,6 +367,7 @@ function flushPendingAnalyze(): void {
 }
 
 export const useEditorStore = create<EditorState>((set, get) => ({
+  session: 0,
   path: null,
   model: null,
   hash: null,
@@ -365,6 +379,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const model = get().model;
     if (!model) return;
     const next = command.apply(model);
+    draftRevision += 1;
     set({
       model: next,
       dirty: true,
@@ -379,6 +394,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (stack.length === 0) return;
     const command = stack[stack.length - 1]!;
     const prev = command.revert(get().model as Model);
+    draftRevision += 1;
     set({
       model: prev,
       dirty: true,
@@ -393,6 +409,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (stack.length === 0) return;
     const command = stack[stack.length - 1]!;
     const next = command.apply(get().model as Model);
+    draftRevision += 1;
     set({
       model: next,
       dirty: true,
@@ -499,7 +516,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   load: (path, model, hash) => {
     flushPendingAnalyze();
+    activeSave = null;
+    draftRevision = 0;
     set({
+      session: ++nextSession,
       path,
       model,
       hash,
@@ -523,17 +543,44 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   save: async (fetchImpl?: typeof fetch) => {
-    const { path, model, hash } = get();
+    const { path, model, hash, session } = get();
     if (!path || !model) throw new Error("no model open");
+    // Do not queue a later draft behind this session's in-flight request.
+    if (activeSave?.session === session) return;
     const yaml = serializeModelYaml(model);
-    const { hash: newHash } = await saveModel(path, yaml, hash ?? undefined, fetchImpl);
-    set({ hash: newHash, dirty: false });
+    const revision = draftRevision;
+    const request = { session };
+    activeSave = request;
+    try {
+      const { hash: newHash } = await saveModel(path, yaml, hash, fetchImpl);
+      if (get().session !== session) return;
+      // Later commands build on the submitted snapshot, so they may use its
+      // new base hash. Only an unchanged draft becomes clean; undo is intact.
+      set({ hash: newHash, ...(draftRevision === revision ? { dirty: false } : {}) });
+    } finally {
+      if (activeSave === request) activeSave = null;
+    }
+  },
+
+  acceptYamlSave: (base, saved) => {
+    const editor = get();
+    if (!editor.path || editor.path !== base.path || !editor.model || editor.session !== base.session ||
+        editor.model !== base.model || editor.hash !== base.hash) return;
+    if (serializeModelYaml(editor.model) === saved.yaml) {
+      // The text is just this graph's snapshot; its undo history still applies.
+      set({ hash: saved.hash, dirty: false });
+    } else {
+      editor.load(editor.path, saved.model, saved.hash);
+    }
   },
 
   reset: () => {
     flushPendingAnalyze();
     reportSink = undefined;
+    activeSave = null;
+    draftRevision = 0;
     set({
+      session: ++nextSession,
       path: null,
       model: null,
       hash: null,

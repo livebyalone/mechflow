@@ -69,6 +69,23 @@ describe("dominant-combination search", () => {
     expect(report.ranked).toEqual([]);
   });
 
+  it("reserves the whole sampled evaluation plan before running", () => {
+    const model = example("combo");
+    for (let i = 0; i < 9; i++) {
+      model.nodes.push({ id: `extra${i}`, kind: "source", name: `Extra ${i}`, rate: 0, activation: "interactive" });
+    }
+    model.endConditions = [{ id: "done", description: "Done", expr: "1" }];
+    expect(dominantCombinations(model, {
+      ...options,
+      runs: 100,
+      steps: 5000,
+      maxEvaluations: 100,
+    })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options", code: "SEARCH_WORK_EXCEEDED" }],
+    });
+  });
+
   it("rejects nodes that are not interactive", () => {
     const result = dominantCombinations(example("combo"), { ...options, nodes: ["gold"] });
     expect(result.ok).toBe(false);

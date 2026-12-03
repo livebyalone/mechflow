@@ -1,6 +1,7 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolRegistry } from "../tool-registry.js";
 import { z } from "zod";
 import { MAX_STEPS, simulate, type StepRecord, type Trace } from "@mechflow/core";
+import { argumentInteger, argumentObject, argumentRecord, budgetInteger } from "../argument-schema.js";
 import { handleError, jsonResult, loadModel, ToolError } from "./analysis.js";
 
 /** What one step adds to the summary: only the parts that happened. */
@@ -81,22 +82,22 @@ export function summarizeTrace(trace: Trace, pools?: string[]) {
 }
 
 /** Register the `simulate` tool on `server`, bound to `modelsRoot`. */
-export function registerSimulateTool(server: McpServer, modelsRoot: string): void {
+export function registerSimulateTool(server: ToolRegistry, modelsRoot: string): void {
   server.registerTool(
     "simulate",
     {
       title: "Simulate model",
-      description: `Run a model step by step (docs/simulation-semantics.md) and return what happened. \`path\` is relative to the models root. \`seed\` (any whole number) makes the run reproducible; \`steps\` is the most steps to run (1 to ${MAX_STEPS}); the run stops earlier if an end condition holds. \`interactive\` schedules interactive nodes by id: "never", "always", a probability from 0 to 1, or a list of step numbers. By default the result is a summary: per-pool and per-register series (initial value then the value after each step), totals over the run, invariant violations, warnings and a per-step summary listing only what happened. \`pools\` limits the series to those pool ids. \`detail: "full"\` returns the complete trace instead, with every edge's flow every step.`,
-      inputSchema: {
+      description: `Run a model step by step (docs/simulation-semantics.md) and return what happened. \`path\` is relative to the models root. \`seed\` (any safe integer) makes the run reproducible; \`steps\` is the most steps to run (1 to ${MAX_STEPS}); the run stops earlier if an end condition holds. \`interactive\` schedules interactive nodes by id: "never", "always", a probability from 0 to 1, or a list of step numbers. By default the result is a summary: per-pool and per-register series (initial value then the value after each step), totals over the run, invariant violations, warnings and a per-step summary listing only what happened. \`pools\` limits the series to those pool ids. \`detail: "full"\` returns the complete trace instead, with every edge's flow every step.`,
+      inputSchema: argumentObject({
         path: z.string().min(1),
-        seed: z.number().int(),
-        steps: z.number().int().positive().max(MAX_STEPS),
-        interactive: z
-          .record(z.union([z.enum(["never", "always"]), z.number(), z.array(z.number().int())]))
-          .optional(),
+        seed: budgetInteger,
+        steps: budgetInteger.positive().max(MAX_STEPS),
+        interactive: argumentRecord(
+          z.union([z.enum(["never", "always"]), z.number(), z.array(argumentInteger)]),
+        ).optional(),
         pools: z.array(z.string()).optional(),
         detail: z.enum(["summary", "full"]).optional(),
-      },
+      }),
     },
     async ({ path: rel, seed, steps, interactive, pools, detail }) => {
       try {
@@ -108,8 +109,12 @@ export function registerSimulateTool(server: McpServer, modelsRoot: string): voi
         }
         const result = simulate(model, { seed, steps, ...(interactive ? { interactive } : {}) });
         if (!result.ok) return jsonResult({ path: rel, errors: result.errors }, true);
-        if (detail === "full") return jsonResult({ path: rel, ...result.trace });
-        return jsonResult({ path: rel, ...summarizeTrace(result.trace, pools) });
+        const { trace } = result;
+        const failed = trace.end?.reason === "error";
+        const data = detail === "full"
+          ? { ...trace, ...(failed ? { stepsRun: trace.steps.length } : {}) }
+          : summarizeTrace(trace, pools);
+        return jsonResult({ path: rel, ...data }, failed);
       } catch (err) {
         return handleError(err);
       }

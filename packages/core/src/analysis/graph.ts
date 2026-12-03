@@ -1,5 +1,6 @@
 import type { Edge, EdgeKind, Model, Node } from "../model/types.js";
 import type { AnalysisIndex } from "./types.js";
+import { analysisMeter, type AnalysisWork } from "./work.js";
 
 /**
  * Build the analysis index: lookup maps plus node->subsystem and property maps
@@ -27,18 +28,14 @@ export function adjacencyFor(
   index: AnalysisIndex,
   kinds: EdgeKind[],
 ): Map<string, string[]> {
-  const adj = new Map<string, string[]>();
-  const ensure = (id: string): void => {
-    if (!adj.has(id)) adj.set(id, []);
-  };
+  const adj = new Map<string, Set<string>>();
   for (const edge of index.model.edges) {
     if (!kinds.includes(edge.kind)) continue;
-    ensure(edge.from);
-    ensure(edge.to);
-    const list = adj.get(edge.from)!;
-    if (!list.includes(edge.to)) list.push(edge.to);
+    if (!adj.has(edge.from)) adj.set(edge.from, new Set());
+    if (!adj.has(edge.to)) adj.set(edge.to, new Set());
+    adj.get(edge.from)!.add(edge.to);
   }
-  return adj;
+  return new Map([...adj].map(([id, successors]) => [id, [...successors]]));
 }
 
 /**
@@ -46,32 +43,37 @@ export function adjacencyFor(
  * lexicographically smallest node comes first, capped at `maxCount` cycles to
  * keep explosion-prone graphs tractable.
  */
-export function simpleCycles(adj: Map<string, string[]>, maxCount = 50): string[][] {
+export function simpleCycles(
+  adj: Map<string, string[]>, maxCount = 50, work: AnalysisWork = analysisMeter().scope(),
+): string[][] {
   const cycles: string[][] = [];
-  const nodes = Array.from(adj.keys()).sort();
-  for (let i = 0; i < nodes.length && cycles.length < maxCount; i++) {
-    const start = nodes[i]!;
-    const subgraph = new Set(nodes.slice(i));
-    const stack: string[] = [start];
-    const onStack = new Set([start]);
-    const dfs = (): boolean => {
-      const top = stack[stack.length - 1]!;
-      for (const next of adj.get(top) ?? []) {
-        if (!subgraph.has(next)) continue;
-        if (next === start) {
-          cycles.push(stack.slice());
-          if (cycles.length >= maxCount) return true;
-        } else if (!onStack.has(next)) {
-          stack.push(next);
-          onStack.add(next);
-          if (dfs()) return true;
-          stack.pop();
-          onStack.delete(next);
-        }
+  if (!work.take(adj.size)) return cycles;
+  for (const start of [...adj.keys()].sort()) {
+    if (!work.take()) break;
+    const path = [start];
+    const visited = new Set(path);
+    const cursors = [0];
+    while (path.length > 0) {
+      const level = path.length - 1;
+      const next = adj.get(path[level]!)?.[cursors[level]!];
+      if (next === undefined) {
+        visited.delete(path.pop()!);
+        cursors.pop();
+        continue;
       }
-      return false;
-    };
-    dfs();
+      if (!work.take()) return cycles;
+      cursors[level] = cursors[level]! + 1;
+      if (next < start || !adj.has(next)) continue;
+      if (next === start) {
+        if (cycles.length >= maxCount) { work.truncate(); return cycles; }
+        if (!work.take(path.length)) return cycles;
+        cycles.push(path.slice());
+      } else if (!visited.has(next)) {
+        path.push(next);
+        visited.add(next);
+        cursors.push(0);
+      }
+    }
   }
   return cycles;
 }

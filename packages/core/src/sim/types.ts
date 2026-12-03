@@ -108,17 +108,37 @@ export interface StepRecord {
   warnings: SimWarning[];
 }
 
-/** A problem that stops a model from being simulated at all. */
+/** An input diagnostic, or a failure that prevents returning a result. */
 export interface SimError {
   path: string;
   message: string;
+  /** Stable machine-readable code where a caller needs to distinguish the refusal. */
+  code?: "WORK_OVERFLOW" | "BATCH_WORK_EXCEEDED" | "SEARCH_WORK_EXCEEDED" |
+    "EVALUATION_BUDGET_EXCEEDED" | "SEARCH_SCORE_OVERFLOW";
+  failure?: RunFailure;
+}
+
+export interface RunFailure {
+  /** Zero-based index in the batch (or optimiser game). */
+  runIndex: number;
+  seed: number;
+  step: number;
+  stepsRun: number;
+  rollout?: { index: number; seed: number; fire: string[] };
+}
+
+export interface FailedRunEnd {
+  reason: "error";
+  step: number;
+  message: string;
+  path?: string;
 }
 
 /** Why a run stopped. */
 export type RunEnd =
   | { reason: "steps"; step: number }
   | { reason: "endCondition"; step: number; conditions: string[] }
-  | { reason: "error"; step: number; message: string };
+  | FailedRunEnd;
 
 /** A whole run (docs/simulation-semantics.md, "Trace"). */
 export interface Trace {

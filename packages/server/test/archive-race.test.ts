@@ -1,15 +1,22 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { unzipSync } from "fflate";
+import { unzipSync, zipSync } from "fflate";
 import { DEAD_WRITER_SWAP_MS } from "@mechflow/files";
 import { expect, it, vi } from "vitest";
 
-const race = vi.hoisted(() => ({ directory: "", source: "", staged: "", restored: false }));
+const race = vi.hoisted(() => ({
+  directory: "", source: "", staged: "", restored: false,
+  beforePublish: null as null | ((destination: string) => void),
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return {
     ...fs,
+    renameSync: (source: string, destination: string) => {
+      if (source.includes(".archive-import-")) race.beforePublish?.(destination);
+      fs.renameSync(source, destination);
+    },
     readdirSync: (path: string, options: { withFileTypes: true }) => {
       const listing = fs.readdirSync(path, options);
       if (path === race.directory && !race.restored) {
@@ -23,13 +30,50 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
-import { exportArchive } from "../src/archive.js";
+import { exportArchive, importArchive } from "../src/archive.js";
+
+function gameArchive(): Uint8Array {
+  const encoder = new TextEncoder();
+  return zipSync({
+    ".mechflow-archive.json": encoder.encode(JSON.stringify({ version: 1, kind: "game", name: "Game" })),
+    "content/model.yaml": encoder.encode("name: imported\n"),
+  });
+}
+
+it.skipIf(process.platform !== "win32")("does not replace an empty destination created at publication", () => {
+  const root = mkdtempSync(join(tmpdir(), "mechflow-import-race-"));
+  race.beforePublish = (destination) => mkdirSync(destination);
+  try {
+    expect(() => importArchive(root, gameArchive())).toThrow(expect.objectContaining({
+      message: "destination already exists", status: 409,
+    }));
+    expect(readdirSync(root)).toEqual(["Game"]);
+    expect(readdirSync(join(root, "Game"))).toEqual([]);
+  } finally {
+    race.beforePublish = null;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("removes staging without publishing if the final rename fails", () => {
+  const root = mkdtempSync(join(tmpdir(), "mechflow-import-failed-"));
+  const failure = Object.assign(new Error("injected publish failure"), { code: "EPERM" });
+  race.beforePublish = () => { throw failure; };
+  try {
+    expect(() => importArchive(root, gameArchive())).toThrow(failure);
+    expect(readdirSync(root)).toEqual([]);
+  } finally {
+    race.beforePublish = null;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("retries when a model returns after the directory snapshot", () => {
   const root = mkdtempSync(join(tmpdir(), "mechflow-archive-race-"));
   try {
-    race.directory = join(root, "Game");
-    mkdirSync(race.directory);
+    const game = join(root, "Game");
+    mkdirSync(game);
+    race.directory = realpathSync.native(game);
     race.source = join(race.directory, "model.yaml");
     race.staged = join(race.directory, ".model.yaml.tmp-999-abcdef");
     race.restored = false;

@@ -4,9 +4,11 @@ This document designs search: searching a model for the
 strategies its design actually rewards, and pushing it to its limits. It covers
 how a player strategy is written in a model, how search explores combinations
 of choices, and what each analysis reports. It builds on the simulation engine,
-run API and Monte Carlo runner in `docs/simulation-semantics.md`, and keeps
-that spec's rules: every run takes an explicit seed, results never depend on
-YAML order, and `packages/core` stays free of IO.
+run API and Monte Carlo runner in [simulation semantics](simulation-semantics.md).
+Runs take an explicit seed, node and edge traversal is independent of YAML
+storage order, and `packages/core` stays free of IO. Search results describe
+what was observed for the tested seeds, settings and budget, not what is true
+for every possible strategy.
 
 **Status:** implemented in `packages/core/src/search`. Choices marked
 **Decision** record the trade-offs made along the way.
@@ -36,10 +38,11 @@ is healthy.
 - **Find the problems without a designer driving.** A designer or an agent
   names an objective, and the tools report dominant combinations, obsolete
   subsystems, narrow possibility spaces and broken boundaries as findings.
-- **Make every result replayable.** Each reported strategy, parameter setting
-  and seed can be run again with `simulate`, or stepped in the web app.
-- **Keep the cost bounded and visible.** Every search has an evaluation budget
-  that the caller can see and raise.
+- **Keep inputs for replay.** Use the same model revision and complete search
+  options to repeat a search. For a candidate, use Core `simulate` or the web
+  controls with the corresponding strategy, setting and run seed.
+- **Keep the cost bounded and visible.** Callers choose an evaluation budget
+  within a separate simulation-work limit.
 - **Use the formats we already have.** Problems are reported as `Finding`s in
   the existing findings panel. Ranked results are reported as plain JSON data,
   which the MCP tools return and the web views plot.
@@ -171,25 +174,46 @@ The measures:
 A candidate's **score** is the mean of the measure over a Monte Carlo batch,
 using `runs` runs with seeds derived as in milestone 2. Its spread (p5, p50 and
 p95) is reported alongside, and the robustness analysis uses it. A search with
-no objective, or one naming an unknown objective, is an error.
+no objective, or one naming an unknown objective, is an error. A failed game
+or trial rollout aborts the whole search, as does an objective that throws or
+returns a non-finite value. No partial trace is scored, and no ranking is
+returned. A normal early end condition still holds its last values.
 
 ### Evaluations and budgets
 
 One **evaluation** is a Monte Carlo batch of one candidate. A candidate is a
 strategy plus parameter values. Every search takes:
 
-- `seed`;
-- `runs` per evaluation (default 20);
-- `steps`;
-- `maxEvaluations` (default 500).
+- `seed` (required [safe integer](simulation-semantics.md#randomness));
+- `runs` per evaluation (1–10,000, default 20);
+- `steps` (1–100,000);
+- `maxEvaluations` (1–100,000, default 500).
 
-Each search reports how many evaluations it used. A search that would need
-more evaluations than the budget allows switches from exhaustive to sampled,
-as each analysis describes, and says so in its report.
+The evaluation budget controls the documented sampling and selection policy;
+for example, a boundary sweep reports its skipped settings and the combination
+search reports `mode: "sampled"` when it cannot try every set. In addition,
+each candidate batch must fit **500,000** requested `runs × steps`, and the
+whole call must fit **5,000,000** requested engine steps. Both limits are
+inclusive. Preflight reserves each planned evaluation at `runs × steps`, using
+an upper bound for adaptive work and a single total for all sub-searches and
+rechecks. The optimiser uses its equivalent evaluations below. Early ends do
+not discount the reservation. These are work units, not elapsed-time or memory
+guarantees.
 
-All evaluations in one search use the **same derived seeds** (common random
-numbers). Differences between candidates are then differences in strategy, not
-in luck.
+An invalid or unaffordable plan is refused before any simulation. The work
+limits never silently switch a search to sampled mode or reduce the requested
+options. A successful result carries `budget.unit: "batch-equivalent"`,
+`evaluationLimit`, `evaluationsReserved`, and `simulationStepsReserved`
+(whole-plan reservation at `runs × steps`). `evaluationsUsed` counts batches
+charged (including the optimiser's conservative rollout charge), not physical
+engine steps. `truncated` indicates that the evaluation budget limited
+settings, candidates, or robustness; it does not imply a failure or measure
+statistical confidence. No budget or score rejection returns a partial ranking.
+
+Candidate evaluations share the **same derived seeds** (common random
+numbers) so the comparison does not assign different samples to different
+candidates. It still covers only that sample. To replay one batch run, use
+its derived seed rather than the search's base seed.
 
 ## The analyses
 
@@ -298,14 +322,17 @@ This analysis finds a subsystem that makes the others obsolete.
   not raw scores, so a large baseline does not make every subsystem look
   dominant.
 - **Budget split.** The budget is split evenly between the unrestricted
-  search and one search per subsystem. One evaluation per other subsystem is
-  held back for the "add their best set" checks.
+  search and one search per subsystem, after a provisional reserve of one
+  evaluation per other subsystem. Before starting, the plan must also fit the
+  possible "add their best set" comparisons. The two directions reuse one
+  evaluation of the same pair. The report's `mode` indicates whether any
+  combination pass sampled.
 - **The overall best** is the best set any of those searches found.
 - **Fire shares** count set members in the unrestricted top 10. This is a
   proxy for fires.
 - **When nothing is reported.** A model with fewer than two subsystems that
-  have interactive nodes raises no finding. So does a check that runs out
-  of budget.
+  have interactive nodes raises no finding. Insufficient budget for the
+  planned comparisons is an error, not a negative finding.
 
 ### Optimiser player (`search-unintended-optimum`)
 
@@ -315,8 +342,8 @@ This analysis shows what the design actually rewards.
   1. For each available action (fire one eligible interactive node, or do
      nothing), it copies the state, applies the action, and plays `horizon`
      steps ahead (default 10) using the do-nothing policy.
-  2. It does this for `rollouts` seeds (default 4), with seeds derived from
-     the step and the action, so the result stays reproducible.
+  2. It does this for `rollouts` seeds (default 4), derived from the game
+     seed, step and rollout index. All actions for the step share those seeds.
   3. It takes the action with the best mean objective.
   4. With `actionsPerStep > 1`, it repeats steps 1–3 greedily on the updated
      choice.
@@ -343,10 +370,11 @@ This analysis shows what the design actually rewards.
   round that prefers doing nothing ends the step's choices.
 - **The played trace** is the first game, made with `createRun`. Its fires
   appear as `firedByHand`.
-- **Budget.** The cost is `(interactive nodes + 1) × rollouts × horizon ×
-  actionsPerStep` evaluations for the games, plus one each for the derived
-  strategy and every intended strategy. A request over `maxEvaluations` is
-  refused with an error before any work is done, rather than cut short.
+- **Budget.** The reserved evaluation count is `2 + intended strategies +
+  (interactive nodes + 1) × rollouts × horizon × actionsPerStep`. The first
+  two evaluations cover the played games and a possible derived strategy. The
+  reservation times `runs × steps` is the total requested work. A request
+  over either limit is refused before any game or rollout, not cut short.
 - **The derived strategy** lists the fired nodes, most fired first, with no
   `when`. Its own score is reported, because it can differ from the
   player's.
@@ -378,7 +406,9 @@ strategies into robust and specialist.
 - **Budget order.** The robustness pass is budgeted first:
   `min(top, budget / 2 / settings)` candidates times the settings. Then one
   evaluation goes to each model strategy. The candidate search gets the
-  rest.
+  rest, or the tool refuses when it cannot cover the required passes.
+  `mode` reports the candidate search mode, and `robustnessLimited` reports
+  when the caller's evaluation budget reduces the robustness pass.
 - **Settings** are the defaults plus each knob alone at its min and max.
   These are the boundary sweep's single-knob settings, built with the same
   helper. A model with no knobs skips the robustness pass.
@@ -400,9 +430,11 @@ strategies into robust and specialist.
   - `possibility_space`.
 
   Each takes the path, the objective, a seed, the budget options and the
-  thresholds, and returns `{ findings, report, evaluationsUsed }`, with a
-  summary by default and `detail: "full"` for the whole report. This mirrors
-  `simulate`. **Decision: separate tools, not one `search` tool with a mode.**
+  thresholds. A successful result includes `findings`, `report`,
+  `evaluationsUsed`, `budget` and `truncated`, with a summary report by
+  default and `detail: "full"` for the whole report. See the
+  [MCP contract](mcp.md#the-search-tools) for failures and replay options.
+  **Decision: separate tools, not one `search` tool with a mode.**
   Separate tools give each one a small, documented input schema, which agents
   call more reliably.
 - **Web:** **Decision: search runs in a Web Worker.** A search can take
@@ -468,8 +500,8 @@ finding:
   at max.
 - `narrow.yaml`: one build path is viable, and the rest trail by more than 30%.
 
-The healthy `economy.yaml` should raise no search findings at the default
-thresholds, apart from what the defaults are tuned against.
+No finding under one seed, objective or budget is not a balance guarantee.
+Read the [evidence and truncation](analysis-evidence.md) alongside the result.
 
 ## Left to the builder
 

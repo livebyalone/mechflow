@@ -56,6 +56,19 @@ describe("chart panel", () => {
     expect(rows[4]!.textContent).toContain("17");
   });
 
+  it("marks a single-run chart partial even if the last plotted step did not change", () => {
+    const broken: Model = {
+      ...model,
+      edges: [{ id: "roll", kind: "flow", from: "luck", to: "hoard", rate: "dice(1, 1 - hoard)" }],
+    };
+    render(<ChartPanel model={broken} />);
+    act(() => useRunStore.getState().step(broken));
+    expect(screen.queryByTestId("chart-run-failed")).toBeNull();
+    act(() => useRunStore.getState().step(broken));
+    expect(screen.getByTestId("chart-run-failed").textContent).toContain("Partial trace: failed at step 2");
+    expect(screen.getByTestId("chart-line-hoard")).toBeDefined();
+  });
+
   it("runs a Monte Carlo batch and draws median lines with p5-p95 bands", () => {
     render(<ChartPanel model={model} />);
     fireEvent.click(screen.getByTestId("chart-view-batch"));
@@ -66,6 +79,22 @@ describe("chart panel", () => {
     expect(batch.runs).toHaveLength(20);
     expect(screen.getByTestId("chart-band-hoard")).toBeDefined();
     expect(screen.getByTestId("chart-line-vault")).toBeDefined();
+  });
+
+  it("removes the bands and shows replay information when a batch fails", () => {
+    const broken: Model = {
+      ...model,
+      edges: [{ id: "roll", kind: "flow", from: "luck", to: "hoard", rate: "dice(1, 1 - hoard)" }],
+    };
+    render(<ChartPanel model={broken} />);
+    fireEvent.click(screen.getByTestId("chart-view-batch"));
+    fireEvent.change(screen.getByTestId("batch-steps"), { target: { value: "1" } });
+    fireEvent.click(screen.getByTestId("batch-run"));
+    expect(screen.getByTestId("chart-band-hoard")).toBeDefined();
+    fireEvent.change(screen.getByTestId("batch-steps"), { target: { value: "2" } });
+    fireEvent.click(screen.getByTestId("batch-run"));
+    expect(screen.getByTestId("batch-error").textContent).toMatch(/Run 0 \(seed \d+\) failed at step 2/);
+    expect(screen.queryByTestId("chart-band-hoard")).toBeNull();
   });
 
   it("refuses a batch too big for the browser", () => {

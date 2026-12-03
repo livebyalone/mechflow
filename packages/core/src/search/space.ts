@@ -8,10 +8,11 @@ import type { Finding } from "../analysis/types.js";
 import type { Model, Objective, Strategy } from "../model/types.js";
 import { spread } from "../sim/montecarlo.js";
 import type { SimError } from "../sim/types.js";
-import { knobsOf, settingsFor, type FieldKnob } from "./boundary.js";
-import { dominantCombinations, focusStrategy, type DominantOptions } from "./dominant.js";
+import { knobsOf, settingsFor, validateFieldKnobs, type FieldKnob } from "./boundary.js";
+import { dominantCombinations, focusStrategy, planDominantCombinations, type DominantOptions } from "./dominant.js";
 import { evaluateCandidate, oriented, resolveObjective } from "./evaluate.js";
-import { DEFAULT_MAX_EVALUATIONS, type SearchResult } from "./types.js";
+import { Budget, checkSearchWork, evaluationBudgetError, invalidSearchOption, resolveSearchBudget, searchResult } from "./budget.js";
+import type { SearchResult } from "./types.js";
 
 export interface SpaceOptions extends Omit<DominantOptions, "minSynergy" | "minMargin"> {
   /** A candidate is viable within this fraction of the best; default 0.1. */
@@ -50,6 +51,9 @@ export interface RobustnessEntry {
 
 export interface SpaceReport {
   objective: Objective;
+  mode: "exhaustive" | "sampled";
+  /** Whether the evaluation budget reduced the advertised robustness pass. */
+  robustnessLimited: boolean;
   candidates: SpaceCandidate[];
   viableCount: number;
   /** Setting labels the robustness pass used. */
@@ -65,9 +69,21 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
   const resolved = resolveObjective(model, options.objective);
   if (!resolved.ok) return resolved;
   const objective = resolved.resolved.objective;
-  const { viable, minViable, minViableShare, top } = { ...SPACE_DEFAULTS, ...options };
+  const { viable = SPACE_DEFAULTS.viable, minViable = SPACE_DEFAULTS.minViable,
+    minViableShare = SPACE_DEFAULTS.minViableShare, top = SPACE_DEFAULTS.top } = options;
+  for (const [key, value] of Object.entries({ top, minViable })) {
+    if (!(Number.isSafeInteger(value) && value >= 1)) return invalidSearchOption(key, `${key} must be a positive safe integer`);
+  }
+  if (!Number.isFinite(viable) || viable < 0) return invalidSearchOption("viable", "viable must be nonnegative and finite");
+  if (!Number.isFinite(minViableShare) || minViableShare < 0 || minViableShare > 1) {
+    return invalidSearchOption("minViableShare", "minViableShare must be from 0 to 1");
+  }
+  const fieldErrors = validateFieldKnobs(model, options.fields);
+  if (fieldErrors.length) return { ok: false, errors: fieldErrors };
   const better = (a: number, b: number): number => oriented(b, objective) - oriented(a, objective);
-  const total = options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS;
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, maxEvaluations: total } = resolvedBudget.budget;
 
   // The robustness pass needs `top` candidates times the settings; the
   // candidate search and the model strategies get the rest.
@@ -77,21 +93,33 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
     settings.length > 1
       ? Math.min(top, Math.floor(total / 2 / settings.length)) * settings.length
       : 0;
-  const searchBudget = Math.max(1, total - robustCost - strategies.length);
+  const searchBudget = total - robustCost - strategies.length;
+  if (searchBudget < 1) {
+    return evaluationBudgetError("maxEvaluations is too small for the possibility-space plan");
+  }
+  const subplan = planDominantCombinations(model, options, searchBudget);
+  if (!subplan.ok) return subplan;
+  // The baseline consumes an evaluation but cannot enter the robustness pass.
+  const topCount = settings.length > 1 ? robustCost / settings.length : 0;
+  const candidateLimit = subplan.plan.evaluations - 1 + strategies.length;
+  const planned = subplan.plan.evaluations + strategies.length + Math.min(topCount, candidateLimit) * settings.length;
+  const workErrors = checkSearchWork(planned, runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
   const search = dominantCombinations(model, {
     objective: options.objective,
     seed: options.seed,
     steps: options.steps,
-    maxEvaluations: searchBudget,
+    maxEvaluations: subplan.plan.evaluations,
     ...(options.runs !== undefined ? { runs: options.runs } : {}),
     ...(options.k !== undefined ? { k: options.k } : {}),
     ...(options.nodes ? { nodes: options.nodes } : {}),
   });
   if (!search.ok) return search;
-  let used = search.result.evaluationsUsed;
+  const budget = new Budget(planned);
+  if (!budget.take(search.result.evaluationsUsed)) return evaluationBudgetError("candidate search exceeded its reservation");
 
   const evaluate = (strategy: Strategy | string, setting = settings[0]!) => {
-    used++;
+    if (!budget.take()) return evaluationBudgetError("possibility-space recheck exceeded its reservation");
     return evaluateCandidate(model, { strategy, ...setting.candidate }, options);
   };
   const scored: Omit<SpaceCandidate, "viable">[] = search.result.report.ranked.map((r) => ({
@@ -146,7 +174,6 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
 
   // Robustness: re-score the best under each single-knob setting.
   const robustness: RobustnessEntry[] = [];
-  const topCount = settings.length > 1 ? robustCost / settings.length : 0;
   for (const candidate of candidates.slice(0, topCount)) {
     const scores: Record<string, number> = {};
     for (const setting of settings) {
@@ -177,19 +204,12 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
   const specialistLabels = new Set(specialists.map((r) => r.label));
   const robust = byWorst.filter((r) => !specialistLabels.has(r.label)).slice(0, 3);
 
+  const mode = search.result.report.mode;
+  const robustnessLimited = settings.length > 1 && topCount < Math.min(top, candidates.length);
   return {
     ok: true,
-    result: {
-      findings,
-      report: {
-        objective,
-        candidates,
-        viableCount,
-        settings: settings.map((s) => s.label),
-        robust,
-        specialists,
-      },
-      evaluationsUsed: used,
-    },
+    result: searchResult<SpaceReport>(resolvedBudget.budget, planned, budget.used, {
+      objective, mode, robustnessLimited, candidates, viableCount, settings: settings.map((s) => s.label), robust, specialists,
+    }, findings, mode === "sampled" || robustnessLimited),
   };
 }

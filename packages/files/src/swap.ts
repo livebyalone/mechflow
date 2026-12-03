@@ -1,17 +1,21 @@
 import {
+  closeSync,
+  constants,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { hashYaml, hashesMatch } from "./hash.js";
+import { hashYaml, normalizeModelHash } from "./hash.js";
+import { inspectEntry, isModelFilename, parseSwapFileName } from "./path-policy.js";
 
 /**
  * Compare-and-swap writes for model files, shared by every writer (the HTTP
@@ -23,8 +27,8 @@ import { hashYaml, hashesMatch } from "./hash.js";
  * atomic `rename` (so no later writer can change what we compare), checks its
  * hash, and publishes with `link`, which fails rather than replacing a file
  * another writer created in the meantime. Either way at most one writer wins
- * and the loser sees a conflict. No lock files, so a crashed writer cannot
- * wedge the others; at worst it leaves a hidden temp file behind.
+ * and the loser sees a conflict. Staging and exclusive creation share a
+ * short per-name guard so an aside does not look like a vacant pathname.
  *
  * The cost is a brief window where the model path does not exist. Readers use
  * {@link readModelText}, which retries through it, and the watcher debounces
@@ -44,31 +48,36 @@ export type SwapResult =
  *
  * - `expected` a hash: replace the file if it still hashes to it. A missing
  *   file is a conflict (`current` null): it may only be moved aside by another
- *   writer's swap, and its content must not be lost. Write unconditionally to
- *   recreate a deleted model.
- * - `expected` `null`: create the file only if it does not exist.
- * - `expected` `undefined`: replace unconditionally (still atomic).
+ *   writer's swap, and its content must not be lost.
+ * - `expected` `null`: create only if the name does not hold a model, staged
+ *   or otherwise. There is no unconditional write mode.
  */
 export function compareAndSwapFileSync(
   target: string,
   data: string,
-  expected?: string | null,
+  expected: string | null,
 ): SwapResult {
+  const version = typeof expected === "string" ? normalizeModelHash(expected) : null;
+  if (expected !== null && version === null) throw new TypeError("a concrete model hash or null is required");
   const tmp = tempPath(target);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(tmp, data, "utf8");
+  if (expected === null && !ensureModelDirectorySync(dirname(target))) return conflict(target);
   try {
-    if (expected === undefined) {
-      renameSync(tmp, target);
-      return { ok: true, hash: hashYaml(data) };
+    writeFileSync(tmp, data, { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (expected !== null && (error as NodeJS.ErrnoException).code === "ENOENT") return conflict(target);
+    throw error;
+  }
+  try {
+    if (version === null) {
+      return linkModelIfVacantSync(tmp, target) ? { ok: true, hash: hashYaml(data) } : conflict(target);
     }
-    if (expected === null) return publish(tmp, target, data);
 
     const staged = asidePath(target);
-    if (!retryOnMissing(() => renameSync(target, staged))) return conflict(target);
+    if (!retryOnMissing(() => renameModelAsideSync(target, staged))) return conflict(target);
     let keepStaged = false;
     try {
-      if (!hashesMatch(hashYaml(readFileSync(staged, "utf8")), expected)) {
+      if (inspectEntry(staged, false) !== "file") throw new Error("invalid staged model file");
+      if (hashYaml(readFileSync(staged, "utf8")) !== version) {
         // Put it back unless another writer already published a newer file,
         // which would have replaced this one anyway.
         linkIfAbsent(staged, target);
@@ -87,14 +96,12 @@ export function compareAndSwapFileSync(
     } finally {
       if (!keepStaged && existsSync(staged)) unlinkSync(staged);
     }
+  } catch (error) {
+    if (error instanceof ModelBusyError) return conflict(target);
+    throw error;
   } finally {
-    if (existsSync(tmp)) unlinkSync(tmp);
+    unlinkIfPresent(tmp);
   }
-}
-
-/** Unconditional atomic write (temp file + rename). */
-export function writeFileAtomicSync(target: string, data: string): void {
-  compareAndSwapFileSync(target, data);
 }
 
 /**
@@ -103,19 +110,24 @@ export function writeFileAtomicSync(target: string, data: string): void {
  * aside for an instant.
  */
 export function readModelText(target: string): string | null {
-  let text: string | null = null;
-  const read = (): boolean => retryOnMissing(() => (text = readFileSync(target, "utf8")));
-  return read() || (recoverStaleModel(target) && read()) ? text : null;
+  return withModelFile(target, () => readFileSync(target, "utf8"));
 }
 
-/**
- * True when `target` is a regular file. Like {@link readModelText}, retries
- * briefly while a concurrent swap has the file moved aside.
- */
+/** True for an ordinary file, retrying through the same swap window as readers. */
 export function isModelFileSync(target: string): boolean {
-  let file = false;
-  const check = (): boolean => retryOnMissing(() => (file = statSync(target).isFile()));
-  return (check() || (recoverStaleModel(target) && check())) && file;
+  return withModelFile(target, () => true) === true;
+}
+
+// Callers resolve the parent first; check the leaf again on each retry before
+// reading bytes, including immediately after any stale-aside recovery.
+function withModelFile<T>(target: string, load: () => T): T | null {
+  let result: T | null = null;
+  const read = (): boolean => retryOnMissing(() => {
+    const kind = inspectEntry(target, false);
+    if (kind === "missing") throw Object.assign(new Error("model not found"), { code: "ENOENT" });
+    if (kind === "file") result = load();
+  });
+  return read() || (recoverStaleModel(target) && read()) ? result : null;
 }
 
 /**
@@ -134,24 +146,6 @@ export function tempPath(target: string): string {
  */
 export function asidePath(target: string): string {
   return join(dirname(target), `.${basename(target)}.aside-${process.pid}-${randomUUID()}`);
-}
-
-/** A hidden swap file name, parsed: the model it belongs to and its writer. */
-export interface SwapFileName {
-  /** Base name of the model file. */
-  original: string;
-  /** `temp`: unpublished new content. `aside`: the model, moved aside. */
-  kind: "temp" | "aside";
-  pid: number;
-}
-
-const SWAP_FILE_RE = /^\.(.+)\.(tmp|aside)-(\d+)-[0-9a-f-]+$/;
-
-/** Parse a {@link tempPath} or {@link asidePath} base name; null for any other. */
-export function parseSwapFileName(name: string): SwapFileName | null {
-  const match = SWAP_FILE_RE.exec(name);
-  if (!match) return null;
-  return { original: match[1]!, kind: match[2] === "aside" ? "aside" : "temp", pid: Number(match[3]) };
 }
 
 /**
@@ -176,9 +170,9 @@ export const DEAD_WRITER_SWAP_MS = 1_000;
  */
 export function isStaleSwapFile(path: string, now = Date.now()): boolean {
   const parsed = parseSwapFileName(basename(path));
-  if (!parsed) return false;
-  const stats = statSync(path, { throwIfNoEntry: false });
-  if (!stats) return false;
+  if (!parsed || !isModelFilename(parsed.original)) return false;
+  const stats = lstatSync(path, { throwIfNoEntry: false });
+  if (!stats?.isFile() || stats.nlink !== 1) return false;
   const age = now - stats.ctimeMs;
   return age > STALE_SWAP_MS || (age > DEAD_WRITER_SWAP_MS && !processAlive(parsed.pid));
 }
@@ -215,7 +209,8 @@ function restoreAsides(dir: string, only: string | null, now: number): string[] 
   const restored: string[] = [];
   for (const entry of entries) {
     const parsed = parseSwapFileName(entry);
-    if (parsed?.kind !== "aside" || (only !== null && parsed.original !== only)) continue;
+    if (parsed?.kind !== "aside" || !isModelFilename(parsed.original) ||
+        (only !== null && parsed.original !== only)) continue;
     if (present.has(parsed.original)) continue;
     const aside = join(dir, entry);
     if (!isStaleSwapFile(aside, now)) continue;
@@ -258,6 +253,99 @@ function processAlive(pid: number): boolean {
  */
 const MISSING_BACKOFF_MS = [1, 2, 4, 8, 16, 32, 64, 128, 256];
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
+
+// libuv's UV_FS_O_TEMPORARY (_O_TEMPORARY) maps to FILE_FLAG_DELETE_ON_CLOSE.
+// Node accepts this flag but does not expose it on fs.constants in Node 22.
+const WINDOWS_DELETE_ON_CLOSE = 0x0040;
+
+export class ModelBusyError extends Error {
+  override name = "ModelBusyError";
+}
+
+/** Move a model aside without another Mechflow writer taking the same inode. */
+export function renameModelAsideSync(source: string, staged: string): void {
+  withModelNameGuard(source, () => renameSync(source, staged));
+}
+
+/** Publish a newly created or moved model without displacing a staged model. */
+export function linkModelIfVacantSync(source: string, target: string): boolean {
+  return withVacantModelNameSync(target, () => linkIfAbsent(source, target));
+}
+
+/** Create an exclusive directory at an approved path, respecting staged models. */
+export function createDirectoryIfVacantSync(target: string): boolean {
+  return withVacantModelNameSync(target, () => {
+    try {
+      mkdirSync(target);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+  });
+}
+
+/** Create missing parents for an approved path without occupying staged model names. */
+export function ensureModelDirectorySync(directory: string): boolean {
+  const kind = inspectEntry(directory, false);
+  if (kind !== "missing") return kind === "directory";
+  const parent = dirname(directory);
+  if (parent === directory || !ensureModelDirectorySync(parent)) return false;
+  return createDirectoryIfVacantSync(directory) || inspectEntry(directory, false) === "directory";
+}
+
+/** Coordinate exclusive publication at names that could hold models.
+ * The publisher itself must also refuse to replace an existing entry. */
+export function withVacantModelNameSync(target: string, publish: () => boolean): boolean {
+  if (!isModelFilename(basename(target))) return publish();
+  try {
+    return withModelNameGuard(target, () => {
+      if (lstatSync(target, { throwIfNoEntry: false })) return false;
+      // No new aside can appear until we release the guard. An existing
+      // aside may be restored or published meanwhile; link refuses to replace
+      // that canonical name. Check aliases using the filesystem's own casing.
+      const dir = dirname(target);
+      const prefix = `.${basename(target)}`;
+      for (const name of readdirSync(dir)) {
+        const swap = parseSwapFileName(name);
+        if (swap?.kind !== "aside") continue;
+        const aside = join(dir, prefix + name.slice(swap.original.length + 1));
+        if (lstatSync(aside, { throwIfNoEntry: false })) return false;
+      }
+      return publish();
+    });
+  } catch (error) {
+    if (error instanceof ModelBusyError) return false;
+    throw error;
+  }
+}
+
+function withModelNameGuard<T>(target: string, action: () => T): T {
+  // Windows also needs this to prevent two concurrent renames of the same
+  // source reporting success. Reuse the private swap name on both platforms.
+  const guard = join(dirname(target), `.${basename(target)}.tmp-0-0`);
+  const autoRemove = process.platform === "win32";
+  const flags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY |
+    (autoRemove ? WINDOWS_DELETE_ON_CLOSE : 0);
+  let fd: number;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fd = openSync(guard, flags);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const delay = MISSING_BACKOFF_MS[attempt];
+      if (delay === undefined) throw new ModelBusyError("model write in progress");
+      Atomics.wait(sleeper, 0, 0, delay);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    try { closeSync(fd); }
+    finally { if (!autoRemove) unlinkIfPresent(guard); }
+  }
+}
 
 /**
  * Run `op`, retrying with backoff while it fails with ENOENT (the file may be

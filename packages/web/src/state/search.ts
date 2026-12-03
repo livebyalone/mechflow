@@ -39,7 +39,9 @@ export const useSearchStore = create<SearchState>((set, get) => ({
     // A cancelled job, or one a newer search replaced, changes nothing.
     if (response === null || get().job !== job) return;
     if (!response.ok) {
-      set({ running: null, error: response.error, job: null });
+      const remaining = { ...get().results };
+      delete remaining[request.analysis];
+      set({ running: null, error: response.error, job: null, results: remaining });
       return;
     }
     set({

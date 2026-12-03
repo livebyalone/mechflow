@@ -7,6 +7,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { Server, ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -141,6 +142,7 @@ describe("PUT with If-Match", () => {
       loaded: string;
     };
     expect(conflict).toBe(true);
+    expect(put.json).toMatchObject({ code: "VERSION_CONFLICT" });
     expect(loaded).toBe(staleHash);
     expect(currentHash).not.toBe(staleHash);
     // The current YAML is returned so the editor can offer reload.
@@ -149,10 +151,28 @@ describe("PUT with If-Match", () => {
     expect(readFileSync(join(modelsRoot, "m.yaml"), "utf8")).toBe(MODEL_V1);
   });
 
-  it("still writes when no If-Match header is sent", async () => {
-    const put = await request("PUT", "/api/models/noifmatch.yaml", MODEL_V2);
-    expect(put.status).toBe(200);
-    expect(readFileSync(join(modelsRoot, "noifmatch.yaml"), "utf8")).toBe(MODEL_V2);
+  it("treats a PUT with no conditions as create-only", async () => {
+    const target = join(modelsRoot, "noifmatch.yaml");
+    expect((await request("PUT", "/api/models/noifmatch.yaml", MODEL_V2)).status).toBe(200);
+    const second = await request("PUT", "/api/models/noifmatch.yaml", MODEL_V1);
+    expect(second).toMatchObject({ status: 409, json: { code: "TARGET_EXISTS" } });
+    expect(readFileSync(target)).toEqual(Buffer.from(MODEL_V2));
+  });
+
+  it("rejects wildcard, malformed or ambiguous write conditions without changing files", async () => {
+    const target = join(modelsRoot, "m.yaml");
+    writeFileSync(target, MODEL_V1);
+    const { hash } = (await request("GET", "/api/models/m.yaml")).json as { hash: string };
+    const headers: Record<string, string>[] = [
+      { "if-match": "*" }, { "if-match": "" }, { "if-match": `W/"${hash}"` },
+      { "if-match": `${hash}, ${hash}` }, { "if-none-match": hash },
+      { "if-match": hash, "if-none-match": "*" },
+    ];
+    for (const condition of headers) {
+      expect(await request("PUT", "/api/models/m.yaml", MODEL_V2, condition))
+        .toMatchObject({ status: 400, json: { code: "INVALID_VERSION" } });
+    }
+    expect(readFileSync(target)).toEqual(Buffer.from(MODEL_V1));
   });
 
   it("matches an If-Match value wrapped in quotes", async () => {
@@ -291,12 +311,12 @@ let stop = false;
 process.stdin.on("end", () => (stop = true)).resume();
 process.stdout.write("ready\\n");
 let saved = 0;
-while (!stop) {
+for (let attempts = 1; !stop; attempts++) {
   const text = readModelText(target);
   const next = text.replace(/mcp=(\\d+)/, (_, n) => "mcp=" + (Number(n) + 1));
   if (compareAndSwapFileSync(target, next, hashYaml(text)).ok) saved++;
   // Yield so the stdin "end" event can be seen.
-  if (saved % 20 === 0) await new Promise((resolve) => setImmediate(resolve));
+  if (attempts % 20 === 0) await new Promise((resolve) => setImmediate(resolve));
 }
 process.stdout.write("saved=" + saved + "\\n");
 `;
@@ -317,7 +337,7 @@ describe("concurrent writers", () => {
   it("loses no write when the server and another process race on one model", async () => {
     const target = join(modelsRoot, "race.yaml");
     writeFileSync(target, counterModel(0, 0));
-    // The built package, as the server itself loads it.
+    // The child uses plain Node, so it needs the built package.
     const filesEntry = new URL("../node_modules/@mechflow/files/dist/index.js", import.meta.url).href;
     const other = spawn(process.execPath, [
       "--input-type=module", "-e", OTHER_WRITER, filesEntry, target,
@@ -326,13 +346,20 @@ describe("concurrent writers", () => {
     let otherErrors = "";
     other.stdout.on("data", (chunk) => (otherOut += chunk));
     other.stderr.on("data", (chunk) => (otherErrors += chunk));
-    const otherDone = new Promise<number | null>((resolve) => other.on("exit", resolve));
-    await new Promise((resolve) => other.stdout.once("data", resolve));
+    other.on("error", (error) => (otherErrors += error.message));
+    other.stdin.on("error", (error) => (otherErrors += error.message));
+    const otherDone = once(other, "close").then(([code]) => code as number | null);
 
     // The browser path through the real handlers, in a tight loop while the
     // other process writes continuously: GET, bump, PUT with If-Match.
     let webSaved = 0;
+    let otherCode: number | null;
     try {
+      const ready = await Promise.race([
+        once(other.stdout, "data", { signal: AbortSignal.timeout(5_000) }).then(([chunk]) => String(chunk)),
+        otherDone.then(() => { throw new Error(`writer exited before ready: ${otherErrors}`); }),
+      ]);
+      expect(ready).toBe("ready\n");
       for (let i = 0; i < 1500; i++) {
         const get = captureJson();
         handleGetModel(modelsRoot, "race.yaml", get.res);
@@ -342,13 +369,17 @@ describe("concurrent writers", () => {
         const put = captureJson();
         handlePutModel(modelsRoot, "race.yaml", counterModel(web + 1, mcp), put.res, hash);
         if (put.status() === 200) webSaved++;
-        else expect(put.status()).toBe(409);
+        else expect({ status: put.status(), response: put.json() }).toMatchObject({
+          status: 409, response: { code: "VERSION_CONFLICT" },
+        });
       }
     } finally {
       other.stdin.end();
+      // Join even when the web writer throws, before the fixture is removed.
+      otherCode = await otherDone;
     }
 
-    expect(await otherDone, otherErrors).toBe(0);
+    expect(otherCode, otherErrors).toBe(0);
     const mcpSaved = Number(/saved=(\d+)/.exec(otherOut)?.[1]);
     expect(webSaved).toBeGreaterThan(0);
     expect(mcpSaved).toBeGreaterThan(0);
