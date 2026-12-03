@@ -4,9 +4,11 @@ This document designs search: searching a model for the
 strategies its design actually rewards, and pushing it to its limits. It covers
 how a player strategy is written in a model, how search explores combinations
 of choices, and what each analysis reports. It builds on the simulation engine,
-run API and Monte Carlo runner in `docs/simulation-semantics.md`, and keeps
-that spec's rules: every run takes an explicit seed, results never depend on
-YAML order, and `packages/core` stays free of IO.
+run API and Monte Carlo runner in [simulation semantics](simulation-semantics.md).
+Runs take an explicit seed, node and edge traversal is independent of YAML
+storage order, and `packages/core` stays free of IO. Search results describe
+what was observed for the tested seeds, settings and budget, not what is true
+for every possible strategy.
 
 **Status:** implemented in `packages/core/src/search`. Choices marked
 **Decision** record the trade-offs made along the way.
@@ -36,8 +38,9 @@ is healthy.
 - **Find the problems without a designer driving.** A designer or an agent
   names an objective, and the tools report dominant combinations, obsolete
   subsystems, narrow possibility spaces and broken boundaries as findings.
-- **Make every result replayable.** Each reported strategy, parameter setting
-  and seed can be run again with `simulate`, or stepped in the web app.
+- **Keep inputs for replay.** Use the same model revision and complete search
+  options to repeat a search. For a candidate, use Core `simulate` or the web
+  controls with the corresponding strategy, setting and run seed.
 - **Keep the cost bounded and visible.** Callers choose an evaluation budget
   within a separate simulation-work limit.
 - **Use the formats we already have.** Problems are reported as `Finding`s in
@@ -181,8 +184,8 @@ returned. A normal early end condition still holds its last values.
 One **evaluation** is a Monte Carlo batch of one candidate. A candidate is a
 strategy plus parameter values. Every search takes:
 
-- `seed`;
-- `runs` per evaluation (1–1,000, default 20);
+- `seed` (required [safe integer](simulation-semantics.md#randomness));
+- `runs` per evaluation (1–10,000, default 20);
 - `steps` (1–100,000);
 - `maxEvaluations` (1–100,000, default 500).
 
@@ -207,9 +210,10 @@ engine steps. `truncated` indicates that the evaluation budget limited
 settings, candidates, or robustness; it does not imply a failure or measure
 statistical confidence. No budget or score rejection returns a partial ranking.
 
-All evaluations in one search use the **same derived seeds** (common random
-numbers). Differences between candidates are then differences in strategy, not
-in luck.
+Candidate evaluations share the **same derived seeds** (common random
+numbers) so the comparison does not assign different samples to different
+candidates. It still covers only that sample. To replay one batch run, use
+its derived seed rather than the search's base seed.
 
 ## The analyses
 
@@ -338,8 +342,8 @@ This analysis shows what the design actually rewards.
   1. For each available action (fire one eligible interactive node, or do
      nothing), it copies the state, applies the action, and plays `horizon`
      steps ahead (default 10) using the do-nothing policy.
-  2. It does this for `rollouts` seeds (default 4), with seeds derived from
-     the step and the action, so the result stays reproducible.
+  2. It does this for `rollouts` seeds (default 4), derived from the game
+     seed, step and rollout index. All actions for the step share those seeds.
   3. It takes the action with the best mean objective.
   4. With `actionsPerStep > 1`, it repeats steps 1–3 greedily on the updated
      choice.
@@ -426,9 +430,11 @@ strategies into robust and specialist.
   - `possibility_space`.
 
   Each takes the path, the objective, a seed, the budget options and the
-  thresholds, and returns `{ findings, report, evaluationsUsed }`, with a
-  summary by default and `detail: "full"` for the whole report. This mirrors
-  `simulate`. **Decision: separate tools, not one `search` tool with a mode.**
+  thresholds. A successful result includes `findings`, `report`,
+  `evaluationsUsed`, `budget` and `truncated`, with a summary report by
+  default and `detail: "full"` for the whole report. See the
+  [MCP contract](mcp.md#the-search-tools) for failures and replay options.
+  **Decision: separate tools, not one `search` tool with a mode.**
   Separate tools give each one a small, documented input schema, which agents
   call more reliably.
 - **Web:** **Decision: search runs in a Web Worker.** A search can take
@@ -494,8 +500,8 @@ finding:
   at max.
 - `narrow.yaml`: one build path is viable, and the rest trail by more than 30%.
 
-The healthy `economy.yaml` should raise no search findings at the default
-thresholds, apart from what the defaults are tuned against.
+No finding under one seed, objective or budget is not a balance guarantee.
+Read the [evidence and truncation](analysis-evidence.md) alongside the result.
 
 ## Left to the builder
 

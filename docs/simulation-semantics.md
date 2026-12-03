@@ -26,8 +26,9 @@ reason. Choices the papers leave open, which mechflow has to settle, are marked
 
 ## Goals
 
-- **Reproducible.** A run is a pure function of the model, a seed and the run
-  options. The same inputs give the same trace on every machine.
+- **Reproducible.** Replay a run with the same engine version, model, seed and
+  run inputs, including any per-step manual fires. A seed alone does not
+  identify a run. See [Randomness](#randomness).
 - **Order-independent.** Reordering nodes or edges in the YAML never changes a
   run. No rule may depend on storage order. This is the flaw found in
   dsgarage/machinations-web, where competing pulls were resolved in the order
@@ -64,8 +65,8 @@ reason. Choices the papers leave open, which mechflow has to settle, are marked
 - The model version remains `1`. A file that fails validation, including one
   with an unsupported version, is not loaded as an editable or runnable model.
   The YAML view and read APIs retain the original text and diagnostics for
-  inspection or copying. Nothing is automatically rewritten. Repair a separate
-  copy; migration tooling and policy for explicit file operations are separate.
+  inspection or copying. Nothing is automatically rewritten. Use a separate
+  copy for [migration review](model-compatibility.md#review-a-separate-copy-dry-run).
 - Successful model validation does not imply simulation readiness for a
   particular set of options and seed. `createRun` and `simulate` also check the
   effective inputs and try to initialize the run.
@@ -423,11 +424,12 @@ stepping. That action is recorded in the trace, so the run can be replayed.
 
 **Decisions.** Schedules are an engine option keyed by node id; naming a node
 that is not interactive, a probability outside `[0, 1]` or a step below 1 is an
-error before the run starts. A fire by hand is a per-step input; firing a node
-that is not interactive throws. A probability is drawn every step for every
-node that has one, even when the node is also fired by hand, so firing by hand
-never shifts later draws. The trace lists every node that fired in `fired` and
-those fired by hand in `firedByHand`. A fired node still needs its conditions.
+error before the run starts. A fire by hand is a per-step input; `Run.fire`
+returns a diagnostic for a non-interactive node and `null` when it queues a
+valid fire. Each probabilistic schedule still draws once per step for its
+node even when that node is fired by hand. The trace lists every node that
+fired in `fired` and those fired by hand in `firedByHand`. A fired node still
+needs its conditions.
 
 **Decision: the web run controls.** They sit in a panel at the bottom right of
 the graph (seed, Step, Play/Pause, Reset, Run N steps, and a Fire button per
@@ -447,9 +449,10 @@ over the batch join the static analysis findings in the findings panel.
 
 ## End conditions and invariants
 
-A run stops after `steps` steps (a required run option), or as soon as any
-`endConditions[].expr` holds after a step. The trace records which condition
-ended the run and at which step.
+A successful run stops at its step limit, if set, or as soon as any
+`endConditions[].expr` holds after a step. If a condition holds on the last
+allowed step, the `endCondition` reason takes precedence. The trace records
+which conditions held and at which step.
 
 **Decision.** End conditions are evaluated like invariants: after phase 6, on
 the new pool amounts and the step's register values, and they hold when the
@@ -464,23 +467,32 @@ are documentation only.
 
 ## Randomness
 
-Every run takes an explicit `seed` (a 32-bit integer). No API has a default
-seed or falls back to `Math.random`.
+Core run and batch APIs and MCP `simulate` require an explicit `seed`: a
+JavaScript safe integer from `-(2^53 - 1)` to `2^53 - 1`. Zero and negative
+seeds are valid. Web run controls start at `1` and pass the selected seed to
+Core; the engine never falls back to `Math.random`.
 
-- The generator is sfc32, with its four state words filled by splitmix32 from
-  the seed and its first 12 outputs discarded. It lives in
-  `packages/core/src/sim/rng.ts` and exposes `next()` in [0, 1), unbiased
-  `int(n)` and a Fisher-Yates `shuffle`. A seed is any safe integer, taken
-  modulo 2^32.
+- The PRNG reduces the seed modulo `2^32` to initialize sfc32. Splitmix32
+  fills its four state words, and the first 12 outputs are discarded. The
+  trace keeps the seed value passed to the run, not the normalized word. The
+  implementation in `packages/core/src/sim/rng.ts` exposes `next()` in [0, 1),
+  unbiased `int(n)` and a Fisher-Yates `shuffle`.
 - Within a step, draws happen in phase order: registers in dependency order
   (ties by id); interactive-probability draws in node-id order; conditions,
   then label-modifier multipliers, in edge-id order; the shuffle for each flow
   group; rates and multipliers in edge-id order; gate routing in gate order;
   node-modifier multipliers in edge-id order; then invariants and end
-  conditions in id order. A trace is
-  therefore stable for a given seed regardless of storage order.
-- Monte Carlo run *i* uses `splitmix32(seed + i)` as its seed. Each run is
-  independent and can be replayed alone.
+  conditions in id order. Node and edge draw order does not depend on storage
+  order. Other inputs, such as a strategy's rule order, can affect the run.
+- Monte Carlo run *i* uses `deriveSeed(seed, i)`: normalize the base seed to
+  32 bits before adding the zero-based index and mixing with splitmix32. To
+  replay one sample, use its reported run seed, not the batch seed.
+
+Keep the exact model snapshot, engine revision, seed, step limit, schedules
+or strategy, parameter values and overrides, and any manual fires by step.
+A trace is not a saved model or an experiment manifest. Recheck a golden run
+when changing engine or runtime versions instead of assuming byte-identical
+results.
 
 **Decisions: Monte Carlo batches** (`packages/core/src/sim/montecarlo.ts`).
 `monteCarlo(model, { seed, runs, steps, interactive?, strategy?, parameters?,
@@ -515,26 +527,26 @@ A run returns:
   node-modifier changes and the nodes triggered for the next step,
 - invariant violations and the end reason.
 
-The trace is plain JSON-serialisable data. It is what the MCP tool returns,
-what the web charts plot and what the simulation-based checks read.
+The trace is JSON-serialisable data. It has a seed, initial amounts and
+registers, committed `steps`, invariant violations and an optional `end`.
+`end` is unset while a stepped run is still in progress. The web charts and
+simulation checks read trace data; [MCP `simulate`](mcp.md#the-simulate-tool)
+returns a summary by default, or the full trace on request.
 
-**Decisions: the run API** (`packages/core/src/sim/run.ts`).
-`simulate(model, { seed, steps, interactive? })` runs to the end and returns
-`{ ok: true, trace }`; `createRun(model, options)` returns a run with `step()`,
-`fire(nodeId)`, `state` and `trace` for stepping by hand, where `steps` is
-optional. A node fired with `fire` acts in the next `step()` only. Both
-validate the model and the options first and return problems as
-`{ ok: false, errors }`. If a register formula throws while initializing step
-0, both return an error at the original `nodes.<index>.formula` with the
-register ID and cause, and no run or trace. `steps` must be a whole number from
-1 to 100,000 and `seed` a safe integer. The trace holds the seed, the initial
-amounts and registers, one record per step, every invariant violation with
-its step, and `end`: `steps` (count reached), `endCondition` (with names), or
-`error` (failed step, message, and a diagnostic path when known). A failed
-step does not commit a state or a step record. For compatibility, `simulate`'s
-`ok: true` means a trace exists, not that the run completed: a trace with
-`end.reason === "error"` is partial and only for diagnosis. The Web run
-controls and MCP `simulate` mark it as failed.
+**Run API** (`packages/core/src/sim/run.ts`). `createRun` returns
+`{ ok: true, run }` with `step()`, `fire(nodeId)`, `state` and `trace` when
+initialization succeeds. `simulate` advances the run until it stops.
+`steps` is required by `simulate` and optional for `createRun`; if supplied,
+it must be an integer from 1 to 100,000.
+
+| Outcome | Core contract |
+| --- | --- |
+| Invalid inputs or initialization failed | `{ ok: false, errors }`, with no run or trace. For a register that fails at step 0, the diagnostic identifies `nodes.<index>.formula`. |
+| Step limit or end condition reached | `simulate` returns `{ ok: true, trace }`; `trace.end.reason` is `steps` or `endCondition` (with the condition IDs). A normal stop does not imply zero invariant violations or a successful objective. |
+| Step failed after initialization | `simulate` still returns `{ ok: true, trace }` for compatibility, with `trace.end.reason: "error"`. `end.step` is the attempted step, `end.message` describes the failure and `end.path` is present when known. The failed step commits no state or record; `trace.steps.length` counts only completed steps. |
+
+A failed trace is diagnostic, not a successful sample. Web and MCP mark the
+failure, and batches and searches do not rank or aggregate partial runs.
 
 **Decisions: strategies and overrides in a run** (docs/search-design.md,
 "Strategies" and "Parameters"). `simulate`, `createRun` and `monteCarlo` also

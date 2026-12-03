@@ -69,9 +69,12 @@ simulation, batch, or search routes.
 ## Conditional writes
 
 `GET /api/models/<path>` and MCP `read_model` return the same `hash`: SHA-1 of
-the original UTF-8 YAML text, even if the model fails validation. Successful
-model writes return the new `hash`. Use the hash of the version you reviewed,
-not a hash fetched silently after a conflict.
+the returned UTF-8 `yaml` text, even if the model fails validation. Successful
+model writes return the new `hash`. It is a version token, not a validation
+result or a backup checksum. For migration review's separate SHA-256 of the
+raw input bytes, see [`inputDigest`](model-compatibility.md#review-a-separate-copy-dry-run).
+Use the hash of the version you reviewed, not a hash fetched silently after a
+conflict.
 
 | HTTP write | Preconditions | Refusal |
 | --- | --- | --- |

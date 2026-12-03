@@ -4,22 +4,26 @@
 [mechflow](../README.md) models. It exposes its tools over a single models
 root: read/inspect models, edit them (write/patch), run the core analysis
 (ghost edges, effect traces, interaction matrix), simulate, and search for
-strategies that break the design.
+potential balance problems in tested strategies.
 
-All tool paths follow the shared [model file access policy](model-files.md):
-use project-relative `.yaml` or `.yml` paths, with no linked files or folders.
-Every write is validated with the core schema before it hits disk, so an invalid
-model is refused rather than written.
+Use `.yaml` or `.yml` model IDs relative to the configured root, with `/`
+separators. The shared [file policy](model-files.md) rejects linked files and
+folders and requires a reviewed version to edit an existing file. Writes are
+validated by Core, but passing validation does not prove a successful run or
+balance. See [model compatibility](model-compatibility.md) and
+[what findings mean](analysis-evidence.md).
 
 ## Build
 
+From the repository root, [install the locked dependencies](../CONTRIBUTING.md#setup),
+then build the MCP package and its workspace dependencies:
+
 ```bash
-pnpm install
-pnpm --filter @mechflow/mcp build   # -> packages/mcp/dist
+pnpm --filter "@mechflow/mcp..." build
 ```
 
-The CLI entry point is `packages/mcp/dist/bin.js` (the `mechflow-mcp` bin). It
-takes one argument:
+The CLI entry point is `packages/mcp/dist/bin.js` (the `mechflow-mcp` bin).
+Use an explicit, existing models directory:
 
 ```bash
 node packages/mcp/dist/bin.js --models /path/to/models
@@ -50,8 +54,9 @@ claude mcp add mechflow -- mechflow-mcp --models ./models
 
 ### Other clients
 
-Register the same stdio command in your client's MCP config. For example, a
-`~/.config/mcp.json`-style entry:
+Register the same stdio command in your client's MCP config. Replace absolute
+paths with paths on your own host (escaping backslashes in JSON on Windows).
+For example, a `~/.config/mcp.json`-style entry:
 
 ```json
 {
@@ -89,20 +94,20 @@ so clients cannot correlate that error to a particular call by ID.
 | `get_interaction_matrix` | Return the mechanic/entity interaction matrix. |
 | `simulate` | Run a model for a number of steps with a seed and return per-pool series, totals and a per-step summary (or the full trace). |
 | `sweep_boundaries` | Run the model at the edges of its parameters and report problems that appear there but not at the defaults. |
-| `find_dominant_combinations` | Find sets of interactive nodes far stronger together than alone. |
-| `compare_systems` | Find a subsystem that makes the others obsolete. |
+| `find_dominant_combinations` | Test combinations of interactive nodes for synergy against single choices. |
+| `compare_systems` | Compare how much each tested subsystem can achieve alone versus together. |
 | `optimize_player` | Play the model with a greedy lookahead player and compare it with the intended strategies. |
-| `possibility_space` | Count how many strategies are viable, and which of the best are robust or specialists. |
+| `possibility_space` | Count viable strategies among the evaluated candidates and compare their robustness. |
 
 ### The `simulate` tool
 
 `simulate` takes `{ path, seed, steps, interactive?, pools?, detail? }` and
-runs the model as described in
-[simulation-semantics.md](simulation-semantics.md). `seed` is a required safe
-integer (zero and negative values are valid), and the same seed always gives
-the same run. `steps` is required, with no default, and ranges from 1 to
-100,000 inclusive. The run stops early at the first step where one of the model's
-`endConditions` holds. `interactive` schedules interactive nodes by id:
+runs the model as described in [simulation semantics](simulation-semantics.md).
+`seed` is a required [safe integer](simulation-semantics.md#randomness),
+including zero and negative values. To repeat a run, use the same reviewed
+model, engine version, seed and options. `steps` is required, from 1 to
+100,000 inclusive. The run can end early at the first step where one of the
+model's `endConditions` holds. `interactive` schedules interactive nodes by id:
 `"never"` (the default), `"always"`, a probability from 0 to 1, or a list of
 step numbers.
 
@@ -136,17 +141,23 @@ returns a summary:
 }
 ```
 
-Each series starts with the initial value, followed by the value after each
-step. `pools` limits the series to those pools, and naming something that is
-not a pool is an error. A step summary lists only what happened in that step:
-`failed` all-mode nodes, `fired` interactive nodes, `triggered` nodes,
-`capacityLoss` and `gateLoss` totals, `invariantViolations` and `ended`
-conditions. `end.reason` is `steps`, `endCondition` (with the `conditions`)
-or `error` (with the failed step and `message`). `detail: "full"` returns the
-full trace instead: every edge's wanted, moved and arrived amounts in every
-committed step, and `pools` is ignored. A failure during either kind of run
-response sets MCP `isError: true` and retains the partial trace and `stepsRun`
-for diagnosis. Step-0 failures return diagnostics without a trace.
+Each summary series starts with the initial value, followed by the value
+for each committed step. The optional `pools` filter narrows the summary;
+if supplied it must name existing pools, even for `detail: "full"`.
+`failed`, `fired`, `triggered` and other per-step fields are present only
+when they have entries. `detail: "full"` returns the Core trace plus `path`,
+including the record for each committed step, with no pool filtering.
+
+- On normal termination, `end.reason` is `steps` or `endCondition`. Count
+  committed steps with `stepsRun` in the summary or `steps.length` in the full
+  trace. An end condition is not a guarantee that all invariants held.
+- After MCP argument checking, run-option validation or an initialization
+  failure returns `{ path, errors }` with `isError: true` and no trace.
+  Invalid models also carry `valid: false`.
+- A failure after initialization sets `isError: true`, preserves the partial
+  summary or trace and includes `stepsRun` in both detail modes.
+  `end.reason: "error"` records the attempted step; `stepsRun` does not count
+  that failed step. Use the partial data for diagnosis, not as a valid sample.
 
 ### The search tools
 
@@ -156,9 +167,9 @@ The five search tools run the analyses in
 - `path`: the model, relative to the models root.
 - `objective`: a model objective id, or an inline objective
   `{id, description, expr, measure: final|mean|endStep, sense: max|min}`.
-- `seed` and `steps`: as for `simulate`. The same seed always gives the same
-  result.
-- `runs`: 1–1,000 Monte Carlo runs per evaluation (default 20). Each batch
+- `seed` and `steps`: as for `simulate`. Keep the model, objective, seed and
+  all options including the budget to repeat the search.
+- `runs`: 1–10,000 Monte Carlo runs per evaluation (default 20). Each batch
   must fit `runs × steps <= 500,000`.
 - `maxEvaluations`: 1–100,000 evaluations (default 500). Independently, the
   whole search must reserve at most 5,000,000 engine steps. See the
@@ -168,14 +179,18 @@ The five search tools run the analyses in
 On success each returns `{ path, findings, report, evaluationsUsed, budget, truncated }`.
 `budget` distinguishes batch equivalents from reserved engine steps; `truncated`
 means the assessment skipped some candidates, settings or robustness checks.
-If any
-run or optimiser rollout fails, the tool returns `{ path, errors }` with
-`isError: true` and no report. Each runtime diagnostic includes `failure`
-with the zero-based `runIndex`, replay `seed`, failed `step`, `stepsRun`, and
-for lookahead, the rollout's index, seed and attempted fires. The findings use
-the shared Finding shape, and their `data` carries what is needed to replay
-them with `simulate`: the seed, and the setting or strategy. Tool-specific
-options:
+`findings` carry `evidence: "dynamic"`, not proof outside the tested sample.
+
+A failed run or optimiser rollout returns `isError: true` with `{ path, errors }`
+and no report. When a step fails, `failure` records the zero-based
+`runIndex`, replay `seed`, failed `step`, committed `stepsRun`, and for
+lookahead, the rollout's index, seed and attempted fires. A budget or score
+refusal instead uses `{ code, errors }`. To repeat the search, send the same
+request against the same model revision. To replay a candidate's strategy
+or overrides, use Core's run API or the relevant Web search controls; MCP
+`simulate` accepts schedules, not strategy, parameter or override options.
+
+Tool-specific options:
 
 - `sweep_boundaries`:
   - `strategy`: a strategy id or inline strategy. The default fires every
@@ -216,9 +231,18 @@ returns (finding `data` trimmed):
       "detail": "Firing pray, sharpen together scores 1880 on wealth, 5.85× the sum of their gains alone and ahead of the best single choice (drill, 435). Replay it with the strategy in data.",
       "nodes": ["pray", "sharpen"],
       "edges": [],
-      "data": { "...": "..." }
+      "data": { "...": "..." },
+      "evidence": "dynamic"
     }
   ],
+  "evaluationsUsed": 7,
+  "budget": {
+    "unit": "batch-equivalent",
+    "evaluationLimit": 500,
+    "evaluationsReserved": 7,
+    "simulationStepsReserved": 420
+  },
+  "truncated": false,
   "report": {
     "objective": "wealth",
     "mode": "exhaustive",
@@ -232,8 +256,7 @@ returns (finding `data` trimmed):
       { "nodes": ["sharpen"], "score": 435, "gain": 135, "synergy": null }
     ],
     "setsScored": 6
-  },
-  "evaluationsUsed": 7
+  }
 }
 ```
 
@@ -283,17 +306,22 @@ description: optional
 properties:
   - id: temperature
     kind: number            # number | flag | tag
+  - id: flammable
+    kind: flag
 subsystems:
   - id: core
     name: Core
     tier: core              # core | support | flavor
 nodes:
   - id: fire
-    kind: mechanic          # pool | source | drain | converter | gate |
-    reads: []               # register | mechanic | entity
+    # pool | source | drain | converter | gate | register | mechanic | entity
+    kind: mechanic
+    name: Fire
+    reads: []
     writes: [temperature]
   - id: wood
     kind: entity
+    name: Wood
     has: [flammable]
 edges:
   - id: fire_to_wood
@@ -303,20 +331,20 @@ edges:
     label: ignites
     polarity: "+"           # "+" | "-" (optional)
     strength: modifier      # modifier | gate (optional)
-noInteraction:              # optional; silences a ghost edge
-  - a: fire
-    b: wood
-    reason: unrelated
+noInteraction: []           # optional; records intentionally unconnected pairs
 invariants: []              # optional
 ```
 
 ## Error handling
 
-Invalid models return validation errors, never a crash:
+Check the MCP tool result's `isError` before treating JSON in its text
+content as a result. Invalid requests that fail JSON-RPC or argument checking
+are protocol errors, not tool result objects.
 
-- A path that escapes the models root returns a clean text error.
-- A model that fails to parse returns `{ valid: false, errors }`; `read_model`
-  also returns the original `yaml` and `hash`.
+- Missing or disallowed paths return a tool text error.
+- For a model that fails validation, `read_model` returns `valid: false`,
+  `errors`, `yaml` and `hash`. Analysis and execution tools reject the model
+  with `{ path, valid: false, errors }`.
 - A structural patch problem (e.g. adding a node that already exists) or a
   patch that produces an invalid model returns
   `{ valid: false, written: false, errors, message }`.
@@ -324,8 +352,8 @@ Invalid models return validation errors, never a crash:
   invalid model.
 - `simulate` returns `{ path, errors }` for options the model cannot run with,
   such as an interactive schedule for a node that is not interactive.
-- The search tools return `{ path, errors }` the same way, for example for an
-  unknown objective or an optimiser run that does not fit `maxEvaluations`.
+- The search tools return `{ path, errors }` for an unknown objective or a
+  failed run, with no successful ranking.
 
 Model, version, and execution errors above are tool results with
 `isError: true`. A well-formed call that cannot fit a work budget also returns
@@ -353,7 +381,7 @@ analysis flags.
 ### 1. Build and register
 
 ```bash
-pnpm --filter @mechflow/mcp build
+pnpm --filter "@mechflow/mcp..." build
 
 claude mcp add mechflow -- \
   node /abs/path/to/mechflow/packages/mcp/dist/bin.js \
@@ -362,15 +390,16 @@ claude mcp add mechflow -- \
 
 ### 2. Write a small model
 
-The map has `rain` feeding `river` (both touch `wetness`), but no edge yet — so
-the analysis will flag them as a ghost edge.
+Use a scratch models root where `watershed.yaml` does not yet exist. The map
+has `rain` feeding `river` (both touch `wetness`), but no edge yet — so the
+analysis will flag them as a ghost edge.
 
 ```json
 {
   "name": "write_model",
   "arguments": {
     "path": "watershed.yaml",
-    "yaml": "version: 1\nname: Watershed\ndescription: Rain feeds a river.\nproperties:\n  - id: wetness\n    kind: number\nsubsystems:\n  - id: core\n    name: Core\n    tier: core\nnodes:\n  - id: rain\n    kind: mechanic\n    reads: []\n    writes: [wetness]\n  - id: river\n    kind: mechanic\n    reads: [wetness]\n    writes: [wetness]\nedges: []\nnoInteraction: []\ninvariants: []\n"
+    "yaml": "version: 1\nname: Watershed\ndescription: Rain feeds a river.\nproperties:\n  - id: wetness\n    kind: number\nsubsystems:\n  - id: core\n    name: Core\n    tier: core\nnodes:\n  - id: rain\n    kind: mechanic\n    name: Rain\n    reads: []\n    writes: [wetness]\n  - id: river\n    kind: mechanic\n    name: River\n    reads: [wetness]\n    writes: [wetness]\nedges: []\nnoInteraction: []\ninvariants: []\n"
   }
 }
 ```

@@ -17,7 +17,8 @@ See the [README](README.md) for running the app and the MCP server.
 
 ## Before you open a pull request
 
-CI runs independently on native Windows and Ubuntu. Run the same checks from
+The [CI matrix](.github/workflows/ci.yml) defines separate native Windows and
+Ubuntu jobs. To reproduce the quality gate locally, run these commands from
 the repository root after the frozen install:
 
 ```bash
@@ -30,16 +31,17 @@ pnpm exec vitest run Tools/test/preview-model.test.mjs --minWorkers=1 --maxWorke
 ```
 
 The full suite includes the B13/B18/B19 simulation cases, C01–C04 analysis and
-search cases, plus path, encoding, and recovery regressions. Each CI job reports
-its platform and any failures or skips; a local run verifies only its own OS.
-For dependency changes, see [locked dependency review](docs/dependency-review.md).
+search cases, plus path, encoding, and recovery regressions. Check the actual
+result and skips on each platform for the revision under review. These jobs
+are not evidence for macOS, container builds, or real-browser behaviour.
+For release and dependency checks, see [locked dependency review](docs/dependency-review.md).
 
 Add or update tests for any behaviour you change. Package tests use Vitest and
 live in each package's `test/` folder. The separate built-tool checks run after
 build. Tests use `fixtures/examples/` or synthetic inputs, never `models/`,
 which users edit through the app.
 
-Format code with Prettier (`npx prettier --write <files>`). Commit messages
+Format code with Prettier (`pnpm exec prettier --write <files>`). Commit messages
 follow [Conventional Commits](https://www.conventionalcommits.org/)
 (`feat:`, `fix:`, `docs:`, `chore:` and so on).
 
