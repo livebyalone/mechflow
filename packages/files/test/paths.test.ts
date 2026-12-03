@@ -1,8 +1,9 @@
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  asidePath,
   listModelPaths,
   readModelText,
   recoverStaleModels,
@@ -10,6 +11,18 @@ import {
   STALE_SWAP_MS,
   tempPath,
 } from "../src/index.js";
+
+const race = vi.hoisted(() => ({ beforeList: null as null | ((path: string) => void) }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    readdirSync: ((path, options) => {
+      if (typeof path === "string") race.beforeList?.(path);
+      return fs.readdirSync(path, options);
+    }) as typeof fs.readdirSync,
+  };
+});
 
 let workspace: string;
 let root: string;
@@ -24,7 +37,10 @@ beforeEach(() => {
   mkdirSync(sibling);
 });
 
-afterEach(() => rmSync(workspace, { recursive: true, force: true }));
+afterEach(() => {
+  race.beforeList = null;
+  rmSync(workspace, { recursive: true, force: true });
+});
 
 describe("model directory policy", () => {
   it("lists only model files under ordinary directories and uses the same IDs for resolution", () => {
@@ -101,6 +117,28 @@ describe("model directory policy", () => {
     expect(listModelPaths(root).models).toEqual(["stock.yaml"]);
     expect(resolveModelPath(root, "alias.yaml")).toBeNull();
     expect(readModelText(alias)).toBeNull();
+  });
+
+  it.each(["missing", "file"] as const)("resolves a model as %s when a second swap advances during inspection", (kind) => {
+    const model = "stock.yaml";
+    const target = join(root, model);
+    const firstScratch = tempPath(target);
+    const directory = realpathSync.native(root);
+    writeFileSync(target, "first publication\n");
+    linkSync(target, firstScratch);
+    race.beforeList = (path) => {
+      if (path !== directory) return;
+      race.beforeList = null;
+      // The first publication loses its scratch name, and a second writer stages it.
+      unlinkSync(firstScratch);
+      renameSync(target, asidePath(target));
+      if (kind === "file") {
+        const secondScratch = tempPath(target);
+        writeFileSync(secondScratch, "second publication\n");
+        linkSync(secondScratch, target);
+      }
+    };
+    expect(resolveModelPath(root, model)).toMatchObject({ path: model, kind, parentExists: true });
   });
 
   it("does not publish non-ordinary stale staging entries", () => {

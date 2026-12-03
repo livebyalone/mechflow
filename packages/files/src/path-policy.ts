@@ -60,16 +60,22 @@ export function inspectEntry(absolute: string, checkLocation = true): EntryKind 
       if (!stats.isDirectory() && !stats.isFile()) return null;
       if (!checkLocation || relative(absolute, realpathSync.native(absolute)) === "") {
         if (stats.isDirectory()) return "directory";
-        return stats.nlink === 1n || hasOnlySwapTwin(absolute, stats) ? "file" : null;
-      }
-      if (process.platform !== "win32" || stats.isDirectory()) return null;
+        if (stats.nlink === 1n) return "file";
+        if (stats.nlink !== 2n) return null;
+        if (hasOnlySwapTwin(absolute, stats)) return "file";
+        // The names may now describe a different phase of a live swap.
+        const current = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+        if (!current) return "missing";
+        if (!current.isFile() ||
+            (current.ino === stats.ino && current.dev === stats.dev && current.nlink === stats.nlink)) return null;
+      } else if (process.platform !== "win32" || stats.isDirectory()) return null;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") return "missing";
       if (process.platform !== "win32" || code !== "EBADF") return null;
     }
-    // NTFS can report the new name of a file renamed during realpath, or
-    // transiently reject the handle. Retry; never accept the redirected name.
+    // Retry a changed file from scratch. NTFS may also report a renamed
+    // file's new path or reject the handle; neither bypasses location checks.
     const delay = INSPECT_BACKOFF_MS[attempt];
     if (delay === undefined) return null;
     Atomics.wait(sleeper, 0, 0, delay);
@@ -79,7 +85,7 @@ export function inspectEntry(absolute: string, checkLocation = true): EntryKind 
 // CAS publishes via a hard link, then unlinks its temp/aside name. Both names
 // must be verified siblings of this model if we see the short-lived second link.
 function hasOnlySwapTwin(absolute: string, stats: BigIntStats): boolean {
-  if (stats.nlink !== 2n || stats.ino === 0n) return false;
+  if (stats.ino === 0n) return false;
   const leaf = basename(absolute);
   const model = parseSwapFileName(leaf)?.original ?? leaf;
   if (!isModelFilename(model)) return false;
@@ -93,7 +99,5 @@ function hasOnlySwapTwin(absolute: string, stats: BigIntStats): boolean {
     const twin = lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
     if (twin?.isFile() && twin.nlink === 2n && twin.ino === stats.ino && twin.dev === stats.dev) return true;
   }
-  // The writer may have removed its scratch name while we looked for it.
-  const current = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
-  return current?.isFile() === true && current.nlink === 1n;
+  return false;
 }
