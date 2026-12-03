@@ -176,6 +176,16 @@ describe("search panel", () => {
     }
   });
 
+  it.each(["systems", "space"] as const)("reports evaluation-budget sampling in %s", async (analysis) => {
+    const model = example("narrow");
+    await act(() => useSearchStore.getState().run(model, { ...request, analysis, maxEvaluations: 8 }));
+    render(<SearchPanel model={model} />);
+    fireEvent.click(screen.getByTestId(`search-tab-${analysis}`));
+    const summary = screen.getByTestId("search-summary").textContent;
+    expect(summary).toContain("Candidates sampled due to the evaluation budget.");
+    if (analysis === "space") expect(summary).toContain("Robustness checks limited by the evaluation budget.");
+  });
+
   it("loads a boundary setting's parameters into the run controls", async () => {
     const model = example("boundary");
     await act(() =>

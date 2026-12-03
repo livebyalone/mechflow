@@ -190,6 +190,15 @@ objectives:
     });
   });
 
+  it("returns a tool result for legal fields that exceed the batch budget", async () => {
+    const { body, isError } = await call("find_dominant_combinations", {
+      path: "combo.yaml", objective: "wealth", seed: 0, runs: 501, steps: 1000,
+    });
+    expect(isError).toBe(true);
+    expect(body).toMatchObject({ code: "BATCH_WORK_EXCEEDED", errors: [{ path: "options" }] });
+    expect(Object.keys(body).sort()).toEqual(["code", "errors"]);
+  });
+
   it("returns option errors as an error result", async () => {
     const { body, isError } = await call("find_dominant_combinations", {
       path: "combo.yaml",

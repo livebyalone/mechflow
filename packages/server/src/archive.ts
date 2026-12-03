@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { zipSync, unzipSync } from "fflate";
+import { inflateRawSync } from "node:zlib";
+import { zipSync } from "fflate";
 import { canonicalModelRoot, isModelFilename, isStaleSwapFile, modelPathId, parseSwapFileName, recoverStaleModel, resolveRootPath } from "@mechflow/files";
 import { folderPathId, renameDirectoryIfVacant, resolveFolderPath } from "./paths.js";
 
@@ -10,7 +11,11 @@ const MAX_CONTENT_BYTES = 100 * 1024 * 1024;
 const MAX_ENTRIES = 5000;
 
 export class ArchiveError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
+  constructor(message: string, readonly status = 400, readonly code?: string) { super(message); }
+}
+
+function contentTooLarge(): ArchiveError {
+  return new ArchiveError("archive content is too large", 413, "ARCHIVE_CONTENT_TOO_LARGE");
 }
 
 type ArchiveKind = "game" | "folder";
@@ -39,8 +44,16 @@ function crc32(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/** Read the central directory so corrupted content cannot be published. */
-function zipChecksums(data: Uint8Array): Map<string, { crc: number; size: number }> {
+interface ZipEntry {
+  name: string;
+  crc: number;
+  size: number;
+  method: number;
+  compressed: Uint8Array;
+}
+
+/** Validate the central directory and declarations before inflating any entry. */
+function zipEntries(data: Uint8Array): ZipEntry[] {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let end = -1;
   for (let at = data.length - 22; at >= Math.max(0, data.length - 65557); at--) {
@@ -52,29 +65,64 @@ function zipChecksums(data: Uint8Array): Map<string, { crc: number; size: number
     throw new ArchiveError("invalid ZIP archive");
   }
   const count = view.getUint16(end + 10, true);
-  const size = view.getUint32(end + 12, true);
-  let at = view.getUint32(end + 16, true);
-  if (count > MAX_ENTRIES || at + size !== end) throw new ArchiveError("invalid ZIP archive");
-  const checksums = new Map<string, { crc: number; size: number }>();
-  for (let i = 0; i < count; i++) {
+  const centralSize = view.getUint32(end + 12, true);
+  const centralStart = view.getUint32(end + 16, true);
+  if (centralStart + centralSize !== end) throw new ArchiveError("invalid ZIP archive");
+  let at = centralStart;
+  let declaredBytes = 0;
+  const entries: ZipEntry[] = [];
+  const seen = new Set<string>();
+  while (at < end) {
     if (at + 46 > end || view.getUint32(at, true) !== 0x02014b50) throw new ArchiveError("invalid ZIP archive");
     const flags = view.getUint16(at + 8, true);
     const nameLength = view.getUint16(at + 28, true);
     const next = at + 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
     if (next > end || flags & 1) throw new ArchiveError("invalid ZIP archive");
+    if (entries.length === MAX_ENTRIES) {
+      throw new ArchiveError("archive has too many entries", 413, "ARCHIVE_TOO_MANY_ENTRIES");
+    }
     let name: string;
     try { name = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(at + 46, at + 46 + nameLength)); }
     catch { throw new ArchiveError("invalid ZIP archive"); }
-    if (checksums.has(name)) throw new ArchiveError("archive has duplicate entries");
+    if (seen.has(name)) throw new ArchiveError("archive has duplicate entries");
+    seen.add(name);
+    if (name !== MANIFEST && !safeEntry(name)) throw new ArchiveError("archive contains an unsafe path");
     const type = (view.getUint32(at + 38, true) >>> 16) & 0xf000;
     if (type !== 0 && type !== 0x8000 && type !== 0x4000) {
       throw new ArchiveError("archive contains an unsupported file type");
     }
-    checksums.set(name, { crc: view.getUint32(at + 16, true), size: view.getUint32(at + 24, true) });
+    const size = view.getUint32(at + 24, true);
+    declaredBytes += size;
+    if (declaredBytes > MAX_CONTENT_BYTES) throw contentTooLarge();
+
+    const method = view.getUint16(at + 10, true);
+    const local = view.getUint32(at + 42, true);
+    if ((method !== 0 && method !== 8) || local + 30 > centralStart ||
+        view.getUint32(local, true) !== 0x04034b50 || (view.getUint16(local + 6, true) & 1) !== 0 ||
+        view.getUint16(local + 8, true) !== method) {
+      throw new ArchiveError("invalid ZIP archive");
+    }
+    // Use the central compressed length so ordinary data descriptors work too.
+    const offset = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+    const stop = offset + view.getUint32(at + 20, true);
+    if (stop > centralStart) throw new ArchiveError("invalid ZIP archive");
+    entries.push({ name, crc: view.getUint32(at + 16, true), size, method, compressed: data.subarray(offset, stop) });
     at = next;
   }
-  if (at !== end) throw new ArchiveError("invalid ZIP archive");
-  return checksums;
+  if (entries.length !== count) throw new ArchiveError("invalid ZIP archive");
+  return entries;
+}
+
+function inflateEntry(entry: ZipEntry, remaining: number): Uint8Array {
+  if (entry.method === 0) return entry.compressed;
+  try {
+    // The inflater enforces the remaining total independently of entry.size.
+    // Its option must be positive; the caller still checks a zero remainder.
+    return inflateRawSync(entry.compressed, { maxOutputLength: Math.max(1, remaining) });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") throw contentTooLarge();
+    throw new ArchiveError("invalid ZIP archive");
+  }
 }
 
 /** Export a model directory, retaining empty folders and original YAML bytes. */
@@ -149,34 +197,25 @@ function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint
 
 /** Import into a new game, or place a folder under an existing game. */
 export function importArchive(modelsRoot: string, data: Uint8Array, game?: string): string {
-  if (data.byteLength > MAX_ARCHIVE_BYTES) throw new ArchiveError("archive is too large", 413);
-  const checksums = zipChecksums(data);
-  const seen = new Set<string>();
-  let bytes = 0;
-  let count = 0;
-  let entries: Record<string, Uint8Array>;
-  try {
-    entries = unzipSync(data, { filter: (file) => {
-      if (++count > MAX_ENTRIES || seen.has(file.name)) throw new ArchiveError("archive has too many or duplicate entries");
-      seen.add(file.name);
-      bytes += file.originalSize;
-      if (bytes > MAX_CONTENT_BYTES) throw new ArchiveError("archive is too large", 413);
-      if (file.name !== MANIFEST && !safeEntry(file.name)) throw new ArchiveError("archive contains an unsafe path");
-      return true;
-    } });
-  } catch (error) {
-    if (error instanceof ArchiveError) throw error;
-    throw new ArchiveError("invalid ZIP archive");
+  if (data.byteLength > MAX_ARCHIVE_BYTES) {
+    throw new ArchiveError("archive is too large", 413, "ARCHIVE_UPLOAD_TOO_LARGE");
   }
-  if (Object.keys(entries).length !== checksums.size) throw new ArchiveError("invalid ZIP archive");
-  for (const [name, value] of Object.entries(entries)) {
-    const expected = checksums.get(name);
-    if (!expected || value.length !== expected.size || crc32(value) !== expected.crc) {
+  const planned = zipEntries(data);
+  const entries = new Map<string, Uint8Array>();
+  let remaining = MAX_CONTENT_BYTES;
+  for (const entry of planned) {
+    const value = inflateEntry(entry, remaining);
+    if (value.byteLength > remaining) throw contentTooLarge();
+    remaining -= value.byteLength;
+    if (value.byteLength !== entry.size || crc32(value) !== entry.crc) {
       throw new ArchiveError("archive content is damaged");
     }
+    entries.set(entry.name, value);
   }
+  const manifestBytes = entries.get(MANIFEST);
+  if (!manifestBytes) throw new ArchiveError("archive manifest missing or invalid");
   let manifest: Manifest;
-  try { manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(entries[MANIFEST])) as Manifest; }
+  try { manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes)) as Manifest; }
   catch { throw new ArchiveError("archive manifest missing or invalid"); }
   if (!manifest || manifest.version !== 1 || !["game", "folder"].includes(manifest.kind) ||
     typeof manifest.name !== "string" || !validName(manifest.name)) {
@@ -196,7 +235,7 @@ export function importArchive(modelsRoot: string, data: Uint8Array, game?: strin
   const target = entry.absolute;
   const staged = mkdtempSync(join(root, ".archive-import-"));
   try {
-    for (const [name, value] of Object.entries(entries)) {
+    for (const [name, value] of entries) {
       if (name === MANIFEST) continue;
       const subpath = name.slice("content/".length).replace(/\/$/, "");
       const abs = join(staged, ...subpath.split("/"));

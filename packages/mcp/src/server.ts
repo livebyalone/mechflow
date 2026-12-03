@@ -2,7 +2,8 @@ import { z } from "zod";
 import { parseModelYaml, serializeModelYaml, validateModel, type Model, type Edge } from "@mechflow/core";
 import { hashYaml, listModelPaths } from "@mechflow/files";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { BoundedStdioTransport } from "./stdio.js";
+import { ToolRegistry } from "./tool-registry.js";
 import { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   modelFileError,
@@ -60,8 +61,9 @@ export function createMcpServer(
   version = "0.1.0",
 ): McpServer {
   const server = new McpServer({ name, version }, { capabilities: { tools: {} } });
+  const tools = new ToolRegistry(server);
 
-  server.registerTool(
+  tools.registerTool(
     "list_models",
     {
       title: "List models",
@@ -78,7 +80,7 @@ export function createMcpServer(
     },
   );
 
-  server.registerTool(
+  tools.registerTool(
     "read_model",
     {
       title: "Read model",
@@ -102,7 +104,7 @@ export function createMcpServer(
     },
   );
 
-  server.registerTool(
+  tools.registerTool(
     "write_model",
     {
       title: "Write model",
@@ -130,7 +132,7 @@ export function createMcpServer(
     },
   );
 
-  server.registerTool(
+  tools.registerTool(
     "patch_model",
     {
       title: "Patch model",
@@ -160,7 +162,7 @@ export function createMcpServer(
     },
   );
 
-  server.registerTool(
+  tools.registerTool(
     "mark_no_interaction",
     {
       title: "Mark no interaction",
@@ -188,7 +190,7 @@ export function createMcpServer(
     },
   );
 
-  server.registerTool(
+  tools.registerTool(
     "add_interaction",
     {
       title: "Add interaction",
@@ -225,9 +227,10 @@ export function createMcpServer(
     },
   );
 
-  registerAnalysisTools(server, modelsRoot);
-  registerSimulateTool(server, modelsRoot);
-  registerSearchTools(server, modelsRoot);
+  registerAnalysisTools(tools, modelsRoot);
+  registerSimulateTool(tools, modelsRoot);
+  registerSearchTools(tools, modelsRoot);
+  tools.installDispatch();
 
   return server;
 }
@@ -287,7 +290,7 @@ function buildInteractionEdge(
 /** Create the server and connect it to a stdio transport (for the CLI). */
 export async function startStdioServer(modelsRoot: string): Promise<void> {
   const server = createMcpServer(modelsRoot);
-  const transport = new StdioServerTransport();
+  const transport = new BoundedStdioTransport();
   await server.connect(transport);
 }
 

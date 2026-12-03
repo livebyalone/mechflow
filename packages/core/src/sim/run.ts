@@ -60,13 +60,11 @@ export type CreateRunResult = { ok: true; run: Run } | { ok: false; errors: SimE
 
 /** Run to completion or return the partial trace with `end.reason === "error"`. */
 export function simulate(model: Model, options: RunOptions): SimulateResult {
-  const errors: SimError[] = [];
   if (options.steps === undefined) {
-    errors.push({ path: "options.steps", message: "steps is required" });
+    return { ok: false, errors: [{ path: "options.steps", message: "steps is required" }, ...checkOptions(options)] };
   }
   const created = createRun(model, options);
-  if (!created.ok) errors.push(...created.errors);
-  if (errors.length > 0 || !created.ok) return { ok: false, errors };
+  if (!created.ok) return created;
   while (created.run.step() !== null);
   return { ok: true, trace: created.run.trace };
 }
@@ -100,6 +98,7 @@ export function failedRunDiagnostic(end: FailedRunEnd, context: Omit<RunFailure,
 /** Prepare a run that advances one step per `step()` call. */
 export function createRun(model: Model, options: RunOptions): CreateRunResult {
   const errors = checkOptions(options);
+  if (errors.length > 0) return { ok: false, errors };
   try {
     const valid = validateModel(model);
     if (!valid.ok) {

@@ -108,6 +108,22 @@ describe("optimiser player", () => {
     });
   });
 
+  it("counts the requested lookahead in the whole-search budget", () => {
+    const model = example("exploit");
+    model.endConditions = [{ id: "done", description: "Done", expr: "1" }];
+    expect(optimizePlayer(model, { ...options, runs: 200, steps: 500, rollouts: 4 })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options", code: "SEARCH_WORK_EXCEEDED" }],
+    });
+  });
+
+  it("distinguishes overflow of legal lookahead operands from an exceeded evaluation budget", () => {
+    expect(optimizePlayer(example("exploit"), { ...options, rollouts: Number.MAX_SAFE_INTEGER })).toMatchObject({
+      ok: false,
+      errors: [{ code: "WORK_OVERFLOW" }],
+    });
+  });
+
   it("refuses work that does not fit the budget", () => {
     const result = optimizePlayer(example("exploit"), { ...options, maxEvaluations: 20 });
     expect(result.ok).toBe(false);

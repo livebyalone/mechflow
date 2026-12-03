@@ -263,6 +263,19 @@ describe("simulate", () => {
     expect(result.trace.steps.map((step) => step.amounts.bank)).toEqual([0, 1, 1, 2]);
   });
 
+  it("allows the requested step limit without padding a run that ends early", () => {
+    const model: Model = {
+      ...saver, endConditions: [{ id: "done", description: "Done", expr: "1" }],
+    };
+    expect(simulate(model, { seed: 0, steps: 100_000 })).toMatchObject({
+      ok: true,
+      trace: { end: { reason: "endCondition", step: 1 }, steps: [{ step: 1 }] },
+    });
+    expect(simulate(model, { seed: 0, steps: 100_001 })).toMatchObject({
+      ok: false, errors: [{ path: "options.steps" }],
+    });
+  });
+
   it("returns option and model errors as data", () => {
     expect(simulate(saver, { seed: 1.5 } as never)).toEqual({
       ok: false,

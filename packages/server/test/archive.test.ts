@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,6 +149,45 @@ describe("archive HTTP round trips", () => {
     expect((await upload(zip)).status).toBe(400);
     expect(existsSync(join(modelsRoot, "Damaged"))).toBe(false);
   });
+
+  it("returns a stable 413 for 5,001 entries including manifest and directories", async () => {
+    const entries: Record<string, Uint8Array> = {
+      ".mechflow-archive.json": Buffer.from('{"version":1,"kind":"game","name":"TooMany"}'),
+    };
+    for (let i = 0; i < 5000; i++) entries[`content/f${i}/`] = new Uint8Array();
+    const res = await upload(zipSync(entries));
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ code: "ARCHIVE_TOO_MANY_ENTRIES" });
+    expect(existsSync(join(modelsRoot, "TooMany"))).toBe(false);
+  });
+
+  it("distinguishes the 50 MiB upload boundary from ZIP validity", async () => {
+    const bytes = new Uint8Array(50 * 1024 * 1024 + 1);
+    expect((await upload(bytes.subarray(0, -1))).status).toBe(400); // It fits, but is not a ZIP.
+    const res = await upload(bytes);
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ code: "ARCHIVE_UPLOAD_TOO_LARGE" });
+  }, 30_000);
+
+  it("includes manifest bytes in the 100 MiB content boundary", async () => {
+    const manifest = Buffer.from('{"version":1,"kind":"game","name":"ContentLimit"}');
+    const length = 100 * 1024 * 1024 - manifest.length;
+    const content = Buffer.alloc(length + 1, " ");
+    content.write(yaml + "# ");
+    const pack = (size: number) => zipSync({
+      ".mechflow-archive.json": manifest,
+      "content/content.yaml": content.subarray(0, size),
+    }, { level: 1 });
+    const root = join(modelsRoot, "ContentLimit");
+    try {
+      const tooLarge = await upload(pack(length + 1));
+      expect(tooLarge.status).toBe(413);
+      expect(await tooLarge.json()).toMatchObject({ code: "ARCHIVE_CONTENT_TOO_LARGE" });
+      expect(existsSync(root)).toBe(false);
+      expect((await upload(pack(length))).status).toBe(201);
+      expect(statSync(join(root, "content.yaml")).size).toBe(length);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
 
   // About 15,000 filesystem operations: under 3 s idle, up to ~11 s on a loaded host.
   it("restores an export at the entry limit", { timeout: 30_000 }, async () => {

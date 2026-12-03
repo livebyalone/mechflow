@@ -109,6 +109,22 @@ describe("monteCarlo", () => {
     expect(replay.trace.end).toMatchObject({ reason: "error", step: 2 });
   });
 
+  it("rejects requested batch work above the cap even when runs would end immediately", () => {
+    const immediate: Model = {
+      ...dice,
+      nodes: [],
+      edges: [],
+      endConditions: [{ id: "done", description: "Done", expr: "1" }],
+    };
+    expect(monteCarlo(immediate, { seed: 1, runs: 501, steps: 1000 })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options", code: "BATCH_WORK_EXCEEDED" }],
+    });
+    const accepted = batch(immediate, 0, 500, 1000);
+    expect(accepted.runs).toHaveLength(500);
+    expect(accepted.runs.every((run) => run.stepsRun === 1 && run.end.reason === "endCondition")).toBe(true);
+  });
+
   it("returns errors as data", () => {
     expect(monteCarlo(dice, { seed: 1, runs: 0, steps: 5 })).toMatchObject({
       ok: false,

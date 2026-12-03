@@ -64,8 +64,14 @@ Register the same stdio command in your client's MCP config. For example, a
 }
 ```
 
-The server uses newline-delimited JSON framing on stdio; no other transport is
-needed.
+The server uses newline-delimited JSON on stdio. Each incoming frame may
+contain at most **16 MiB of raw bytes**, including an optional CR and excluding
+its terminating LF. This applies to all messages, including every `tools/call`,
+and counts the JSON-RPC envelope, whitespace and escapes. It is checked before
+UTF-8 decoding and JSON parsing. The server discards an oversized frame through
+the next LF and replies with JSON-RPC `-32000` (`data.code:
+REQUEST_MESSAGE_TOO_LARGE`, `id: null`). The oversized request ID is not parsed,
+so clients cannot correlate that error to a particular call by ID.
 
 ## Tools
 
@@ -92,9 +98,10 @@ needed.
 
 `simulate` takes `{ path, seed, steps, interactive?, pools?, detail? }` and
 runs the model as described in
-[simulation-semantics.md](simulation-semantics.md). `seed` is any whole
-number, and the same seed always gives the same run. `steps` is at most
-100,000. The run stops early at the first step where one of the model's
+[simulation-semantics.md](simulation-semantics.md). `seed` is a required safe
+integer (zero and negative values are valid), and the same seed always gives
+the same run. `steps` is required, with no default, and ranges from 1 to
+100,000 inclusive. The run stops early at the first step where one of the model's
 `endConditions` holds. `interactive` schedules interactive nodes by id:
 `"never"` (the default), `"always"`, a probability from 0 to 1, or a list of
 step numbers.
@@ -151,8 +158,11 @@ The five search tools run the analyses in
   `{id, description, expr, measure: final|mean|endStep, sense: max|min}`.
 - `seed` and `steps`: as for `simulate`. The same seed always gives the same
   result.
-- `runs`: Monte Carlo runs per evaluation (default 20).
-- `maxEvaluations`: the most evaluations to spend (default 500).
+- `runs`: 1–1,000 Monte Carlo runs per evaluation (default 20). Each batch
+  must fit `runs × steps <= 500,000`.
+- `maxEvaluations`: 1–100,000 evaluations (default 500). Independently, the
+  whole search must reserve at most 5,000,000 engine steps. See the
+  [accounting rules](search-design.md#evaluations-and-budgets).
 - `detail`: `"summary"` (the default) or `"full"`, the whole report.
 
 On success each returns `{ path, findings, report, evaluationsUsed }`. If any
@@ -314,7 +324,22 @@ Invalid models return validation errors, never a crash:
 - The search tools return `{ path, errors }` the same way, for example for an
   unknown objective or an optimiser run that does not fit `maxEvaluations`.
 
-All error results set `isError: true`.
+Model, version, and execution errors above are tool results with
+`isError: true`. A well-formed call that cannot fit a work budget also returns
+`isError: true`, with a JSON text object `{ code, errors }` and no report.
+Codes are `BATCH_WORK_EXCEEDED`, `SEARCH_WORK_EXCEEDED`,
+`EVALUATION_BUDGET_EXCEEDED`, and `WORK_OVERFLOW` for unsafe arithmetic.
+
+Invalid UTF-8 or JSON returns JSON-RPC `-32700`; an invalid envelope returns
+`-32600`. Unknown tools return `-32602` (`error.data.code: UNKNOWN_TOOL`).
+Invalid `tools/call` parameters also return `-32602`, with the request ID
+when its envelope is valid. For argument errors, `error.data.code` is `MISSING_ARGUMENT`,
+`INVALID_ARGUMENT`, or `ARGUMENT_OUT_OF_RANGE`, with a fixed top-level field
+name when available. For example, zero steps is `INVALID_ARGUMENT`, but a
+positive safe `steps` above 100,000 is `ARGUMENT_OUT_OF_RANGE`. A JSON number
+that parses as non-finite is `INVALID_ARGUMENT`; a literal `NaN` or `Infinity`
+is not JSON. These and the budget refusals do not echo arguments or physical
+paths.
 
 ## Worked example
 

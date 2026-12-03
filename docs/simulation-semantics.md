@@ -491,8 +491,13 @@ and p5/p25/p50/p75/p95 at every step from 0 (initial) to `steps`; and per pool,
 every run's final amount (sorted) with its spread, min and max. A run that
 reaches an end condition early keeps its last values for the remaining steps.
 Quantiles interpolate linearly between order statistics. `keepTraces` returns
-every successful trace for batch checks. The batch stops at the **first**
-failed run and returns `{ ok: false, errors }`, without statistics or traces,
+every successful trace for batch checks. Before running or allocating result
+series, Core requires `runs × steps <= 500,000`, using the requested steps of
+every run. Early ends do not relax this check: the batch still produces the
+requested series length. Diagnostics keep `stepsRun` as committed steps;
+an engine failure additionally attempted the failed step, and a step-0
+failure attempted none. The batch stops at the **first** failed run and
+returns `{ ok: false, errors }`, without statistics or traces,
 even if earlier runs completed. A run failure reports a zero-based `runIndex`,
 its replay `seed`, failed `step`, `stepsRun` (committed steps) and a diagnostic.
 Model, option and step-0 errors also abort the batch.

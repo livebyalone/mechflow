@@ -103,6 +103,29 @@ describe("simulate tool", () => {
     expect(a.body).toEqual(b.body);
   });
 
+  it("rejects missing, zero, and non-integer steps as JSON-RPC parameter errors", async () => {
+    for (const [options, code] of [
+      [{}, "MISSING_ARGUMENT"],
+      [{ steps: 0 }, "INVALID_ARGUMENT"],
+      [{ steps: 1.5 }, "INVALID_ARGUMENT"],
+      [{ steps: 100_001 }, "ARGUMENT_OUT_OF_RANGE"],
+      [{ steps: 2 ** 53 }, "INVALID_ARGUMENT"],
+    ] as const) {
+      await expect(call({ path: "economy.yaml", seed: 0, ...options })).rejects.toMatchObject({
+        code: -32602,
+        data: { code, field: "steps" },
+      });
+    }
+  });
+
+  it("accepts zero and negative safe seeds without substituting a default", async () => {
+    for (const seed of [0, -1]) {
+      const { body, isError } = await call({ path: "economy.yaml", seed, steps: 1 });
+      expect(isError).toBe(false);
+      expect(body.seed).toBe(seed);
+    }
+  });
+
   it("returns option errors as data", async () => {
     const { body, isError } = await call({
       path: "economy.yaml",

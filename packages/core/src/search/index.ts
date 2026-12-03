@@ -11,6 +11,7 @@ export {
 export {
   DEFAULT_MAX_EVALUATIONS,
   DEFAULT_RUNS,
+  MAX_SEARCH_WORK,
   type Candidate,
   type SearchOptions,
   type SearchResult,

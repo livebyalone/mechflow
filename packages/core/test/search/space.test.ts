@@ -64,4 +64,22 @@ describe("possibility space", () => {
       30,
     );
   });
+
+  it("includes robustness rechecks in the whole-search work", () => {
+    const model = example("narrow");
+    model.endConditions = [{ id: "done", description: "Done", expr: "1" }];
+    expect(possibilitySpace(model, { ...options, runs: 100, steps: 5000 })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options", code: "SEARCH_WORK_EXCEEDED" }],
+    });
+  });
+
+  it("refuses an evaluation budget too small for the declared search plan", () => {
+    const model = example("narrow");
+    model.strategies = [{ id: "smithing", description: "Smith only.", rules: [{ fire: "smith" }] }];
+    expect(possibilitySpace(model, { ...options, maxEvaluations: 1 })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options.maxEvaluations", code: "EVALUATION_BUDGET_EXCEEDED" }],
+    });
+  });
 });

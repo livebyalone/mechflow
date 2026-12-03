@@ -212,6 +212,8 @@ interface Row {
 
 function Results({ result }: { result: Extract<SearchResponse, { ok: true }> }): JSX.Element {
   const findings = result.findings.length;
+  const sampled =
+    (result.analysis === "systems" || result.analysis === "space") && result.report.mode === "sampled";
   return (
     <div
       data-testid="search-results"
@@ -220,6 +222,9 @@ function Results({ result }: { result: Extract<SearchResponse, { ok: true }> }):
       <p data-testid="search-summary" style={muted}>
         {findings === 0 ? "No findings" : `${findings} finding${findings === 1 ? "" : "s"}`},{" "}
         {result.evaluationsUsed} evaluations.
+        {sampled && " Candidates sampled due to the evaluation budget."}
+        {result.analysis === "space" && result.report.robustnessLimited &&
+          " Robustness checks limited by the evaluation budget."}
       </p>
       <ResultTables result={result} />
     </div>

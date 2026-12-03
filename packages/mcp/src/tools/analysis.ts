@@ -1,5 +1,5 @@
 import { type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolRegistry } from "../tool-registry.js";
 import { z } from "zod";
 import {
   analyzeModel,
@@ -73,7 +73,7 @@ export function handleError(err: unknown): CallToolResult {
  * - `list_ghost_edges`  — related-but-unconnected mechanic/entity pairs.
  * - `get_interaction_matrix` — the mechanic/entity interaction matrix.
  */
-export function registerAnalysisTools(server: McpServer, modelsRoot: string): void {
+export function registerAnalysisTools(server: ToolRegistry, modelsRoot: string): void {
   server.registerTool(
     "analyze_model",
     {

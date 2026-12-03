@@ -10,7 +10,12 @@ export function argumentRecord<Value extends z.ZodType>(value: Value) {
   return z.record(z.string(), value).meta({ propertyNames: undefined });
 }
 
-// Preserve the original integer contract; Zod 4's .int() adds a safe-integer bound.
+// Preserve the integer contract for options unrelated to work accounting.
 export const argumentInteger = z.number()
   .refine(Number.isInteger, { error: "Expected integer, received float" })
+  .meta({ type: "integer" });
+
+// Budget operands and seeds must be exact; seed has no sign constraint.
+export const budgetInteger = z.number()
+  .refine(Number.isSafeInteger, { error: "Expected safe integer" })
   .meta({ type: "integer" });

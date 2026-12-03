@@ -8,13 +8,16 @@ import type { Finding } from "../analysis/types.js";
 import type { Model, Objective } from "../model/types.js";
 import type { SimError } from "../sim/types.js";
 import {
+  countDominantEvaluations,
   dominantCombinations,
+  DOMINANT_DEFAULTS,
   focusStrategy,
   type DominantOptions,
   type RankedSet,
 } from "./dominant.js";
 import { evaluateCandidate, oriented, resolveObjective } from "./evaluate.js";
-import { DEFAULT_MAX_EVALUATIONS, type SearchResult } from "./types.js";
+import { checkSearchWork, evaluationBudgetError, resolveSearchBudget } from "./budget.js";
+import type { SearchResult } from "./types.js";
 
 export interface SystemsOptions extends Omit<
   DominantOptions,
@@ -47,6 +50,8 @@ export interface SubsystemSummary {
 
 export interface SystemsReport {
   objective: Objective;
+  /** Whether any of the existing dominant-combination passes sampled. */
+  mode: "exhaustive" | "sampled";
   overall: RankedSet | null;
   subsystems: SubsystemSummary[];
 }
@@ -64,15 +69,44 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
   for (const node of model.nodes) {
     if (!("activation" in node) || node.activation !== "interactive") continue;
     const key = node.subsystem ?? NO_SUBSYSTEM;
-    groups.set(key, [...(groups.get(key) ?? []), node.id].sort());
+    const group = groups.get(key);
+    if (group) group.push(node.id);
+    else groups.set(key, [node.id]);
   }
   const keys = [...groups.keys()].sort();
 
-  // The budget is split evenly between the unrestricted search and one per
-  // subsystem, keeping a few evaluations for the "add another subsystem" checks.
-  const total = options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS;
+  const { k = DOMINANT_DEFAULTS.k } = options;
+  if (!(Number.isSafeInteger(k) && k >= 1)) {
+    return { ok: false, errors: [{ path: "options.k", message: "k must be a whole number of at least 1" }] };
+  }
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, maxEvaluations: total } = resolvedBudget.budget;
+  if (keys.length + 1 > total) {
+    return evaluationBudgetError("maxEvaluations cannot cover all subsystem baselines");
+  }
+  // Keep the existing split. Preflight the sum of the subplans and reserve one
+  // score per possible pair of subsystem winners. Both directions reuse it.
   const reserve = Math.max(0, keys.length - 1);
   const share = Math.max(1, Math.floor((total - reserve) / (keys.length + 1)));
+  const sizes = Array.from(groups.values(), (group) => group.length);
+  const overallPlan = countDominantEvaluations(sizes.reduce((sum, size) => sum + size, 0), k, share);
+  let planned = BigInt(overallPlan.evaluations);
+  let groupWinners = 0;
+  let sampled = !overallPlan.exhaustive;
+  for (const size of sizes) {
+    const subplan = countDominantEvaluations(size, k, share);
+    planned += BigInt(subplan.evaluations);
+    if (!subplan.exhaustive) sampled = true;
+    if (subplan.evaluations > 1) groupWinners++;
+  }
+  const winners = BigInt(groupWinners);
+  planned += (winners * (winners - 1n)) / 2n;
+  if (planned > BigInt(total)) {
+    return evaluationBudgetError("maxEvaluations is too small for the subsystem comparison plan");
+  }
+  const workErrors = checkSearchWork(Number(planned), runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
   let used = 0;
   const run = (nodes?: string[]) => {
     // Only the shared search options pass through: `minMargin` means
@@ -116,7 +150,7 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
     const best = bests.get(key) ?? null;
     return {
       subsystem: key,
-      nodes: groups.get(key)!,
+      nodes: groups.get(key)!.sort(),
       best,
       share: best && overallGain > 0 ? gainOf(best.score) / overallGain : null,
       topShare:
@@ -125,6 +159,7 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
   });
 
   const findings: Finding[] = [];
+  const pairScores = new Map<string, number>();
   if (keys.length > 1) {
     for (const summary of subsystems) {
       if (!summary.best || summary.share === null || summary.share < dominance) continue;
@@ -134,18 +169,20 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
       let obsolete = true;
       for (const other of subsystems) {
         if (other === summary || !other.best) continue;
-        if (used >= total) {
-          obsolete = false;
-          break;
+        const pair = JSON.stringify([summary.subsystem, other.subsystem].sort());
+        let score = pairScores.get(pair);
+        if (score === undefined) {
+          const together = evaluateCandidate(
+            model,
+            { strategy: focusStrategy([...summary.best.nodes, ...other.best.nodes]) },
+            options,
+          );
+          if (!together.ok) return together;
+          score = together.evaluation.score;
+          pairScores.set(pair, score);
+          used++;
         }
-        used++;
-        const together = evaluateCandidate(
-          model,
-          { strategy: focusStrategy([...summary.best.nodes, ...other.best.nodes]) },
-          options,
-        );
-        if (!together.ok) return together;
-        const extra = gainOf(together.evaluation.score) - own;
+        const extra = gainOf(score) - own;
         additions.push({ subsystem: other.subsystem, gain: extra });
         if (extra >= minMargin * Math.abs(own)) obsolete = false;
       }
@@ -176,6 +213,10 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
 
   return {
     ok: true,
-    result: { findings, report: { objective, overall, subsystems }, evaluationsUsed: used },
+    result: {
+      findings,
+      report: { objective, mode: sampled ? "sampled" : "exhaustive", overall, subsystems },
+      evaluationsUsed: used,
+    },
   };
 }

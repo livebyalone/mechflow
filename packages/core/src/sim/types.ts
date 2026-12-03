@@ -112,6 +112,8 @@ export interface StepRecord {
 export interface SimError {
   path: string;
   message: string;
+  /** Stable machine-readable code for request/work-budget rejections. */
+  code?: "WORK_OVERFLOW" | "BATCH_WORK_EXCEEDED" | "SEARCH_WORK_EXCEEDED" | "EVALUATION_BUDGET_EXCEEDED";
   failure?: RunFailure;
 }
 

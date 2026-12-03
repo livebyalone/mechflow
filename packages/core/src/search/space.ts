@@ -9,9 +9,10 @@ import type { Model, Objective, Strategy } from "../model/types.js";
 import { spread } from "../sim/montecarlo.js";
 import type { SimError } from "../sim/types.js";
 import { knobsOf, settingsFor, type FieldKnob } from "./boundary.js";
-import { dominantCombinations, focusStrategy, type DominantOptions } from "./dominant.js";
+import { dominantCombinations, focusStrategy, planDominantCombinations, type DominantOptions } from "./dominant.js";
 import { evaluateCandidate, oriented, resolveObjective } from "./evaluate.js";
-import { DEFAULT_MAX_EVALUATIONS, type SearchResult } from "./types.js";
+import { checkSearchWork, evaluationBudgetError, resolveSearchBudget } from "./budget.js";
+import type { SearchResult } from "./types.js";
 
 export interface SpaceOptions extends Omit<DominantOptions, "minSynergy" | "minMargin"> {
   /** A candidate is viable within this fraction of the best; default 0.1. */
@@ -50,6 +51,9 @@ export interface RobustnessEntry {
 
 export interface SpaceReport {
   objective: Objective;
+  mode: "exhaustive" | "sampled";
+  /** Whether the evaluation budget reduced the advertised robustness pass. */
+  robustnessLimited: boolean;
   candidates: SpaceCandidate[];
   viableCount: number;
   /** Setting labels the robustness pass used. */
@@ -66,8 +70,13 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
   if (!resolved.ok) return resolved;
   const objective = resolved.resolved.objective;
   const { viable, minViable, minViableShare, top } = { ...SPACE_DEFAULTS, ...options };
+  if (!(Number.isSafeInteger(top) && top >= 1)) {
+    return { ok: false, errors: [{ path: "options.top", message: "top must be a whole number of at least 1" }] };
+  }
   const better = (a: number, b: number): number => oriented(b, objective) - oriented(a, objective);
-  const total = options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS;
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, maxEvaluations: total } = resolvedBudget.budget;
 
   // The robustness pass needs `top` candidates times the settings; the
   // candidate search and the model strategies get the rest.
@@ -77,7 +86,18 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
     settings.length > 1
       ? Math.min(top, Math.floor(total / 2 / settings.length)) * settings.length
       : 0;
-  const searchBudget = Math.max(1, total - robustCost - strategies.length);
+  const searchBudget = total - robustCost - strategies.length;
+  if (searchBudget < 1) {
+    return evaluationBudgetError("maxEvaluations is too small for the possibility-space plan");
+  }
+  const subplan = planDominantCombinations(model, options, searchBudget);
+  if (!subplan.ok) return subplan;
+  // The baseline consumes an evaluation but cannot enter the robustness pass.
+  const topCount = settings.length > 1 ? robustCost / settings.length : 0;
+  const candidateLimit = subplan.plan.evaluations - 1 + strategies.length;
+  const planned = subplan.plan.evaluations + strategies.length + Math.min(topCount, candidateLimit) * settings.length;
+  const workErrors = checkSearchWork(planned, runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
   const search = dominantCombinations(model, {
     objective: options.objective,
     seed: options.seed,
@@ -146,7 +166,6 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
 
   // Robustness: re-score the best under each single-knob setting.
   const robustness: RobustnessEntry[] = [];
-  const topCount = settings.length > 1 ? robustCost / settings.length : 0;
   for (const candidate of candidates.slice(0, topCount)) {
     const scores: Record<string, number> = {};
     for (const setting of settings) {
@@ -183,6 +202,8 @@ export function possibilitySpace(model: Model, options: SpaceOptions): SpaceResu
       findings,
       report: {
         objective,
+        mode: search.result.report.mode,
+        robustnessLimited: settings.length > 1 && topCount < Math.min(top, candidates.length),
         candidates,
         viableCount,
         settings: settings.map((s) => s.label),

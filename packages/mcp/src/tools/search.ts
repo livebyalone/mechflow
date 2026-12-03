@@ -1,6 +1,8 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolRegistry } from "../tool-registry.js";
 import { z } from "zod";
 import {
+  MAX_BATCH_WORK,
+  MAX_SEARCH_WORK,
   MAX_STEPS,
   boundarySweep,
   compareSystems,
@@ -10,7 +12,7 @@ import {
   type Finding,
   type SimError,
 } from "@mechflow/core";
-import { argumentInteger, argumentObject, argumentRecord } from "../argument-schema.js";
+import { argumentInteger, argumentObject, argumentRecord, budgetInteger } from "../argument-schema.js";
 import { handleError, jsonResult, loadModel } from "./analysis.js";
 
 /**
@@ -46,10 +48,10 @@ const strategy = z.union([
 const common = {
   path: z.string().min(1),
   objective,
-  seed: argumentInteger,
-  steps: argumentInteger.positive().max(MAX_STEPS),
-  runs: argumentInteger.positive().max(1000).optional(),
-  maxEvaluations: argumentInteger.positive().max(100_000).optional(),
+  seed: budgetInteger,
+  steps: budgetInteger.positive().max(MAX_STEPS),
+  runs: budgetInteger.positive().max(1000).optional(),
+  maxEvaluations: budgetInteger.positive().max(100_000).optional(),
   detail: z.enum(["summary", "full"]).optional(),
 };
 
@@ -57,7 +59,8 @@ const COMMON_DOC =
   "`path` is relative to the models root. `objective` is a model objective id or an inline objective " +
   "{id, description, expr, measure: final|mean|endStep, sense: max|min}. `seed` makes the search " +
   "reproducible; `steps` is the length of each run and `runs` the Monte Carlo runs per evaluation " +
-  "(default 20). `maxEvaluations` caps the work (default 500); the result reports `evaluationsUsed`. " +
+  `(default 20). \`maxEvaluations\` caps evaluations (default 500); the result reports \`evaluationsUsed\`. ` +
+  `Requested simulation work is capped at ${MAX_BATCH_WORK} steps per batch and ${MAX_SEARCH_WORK} per search. ` +
   'Problems come back as `findings` (the shared Finding shape). `detail: "full"` returns the whole ' +
   "report instead of the summary.";
 
@@ -76,7 +79,12 @@ function respond<R>(
   try {
     const { model } = loadModel(modelsRoot, rel);
     const outcome = analysis(model);
-    if (!outcome.ok) return jsonResult({ path: rel, errors: outcome.errors }, true);
+    if (!outcome.ok) {
+      const code = outcome.errors.find((error) => error.code !== undefined)?.code;
+      return code
+        ? jsonResult({ code, errors: outcome.errors }, true)
+        : jsonResult({ path: rel, errors: outcome.errors }, true);
+    }
     const { findings, report, evaluationsUsed } = outcome.result;
     return jsonResult({
       path: rel,
@@ -92,7 +100,7 @@ function respond<R>(
 const round = (n: number): number => Math.round(n * 100) / 100;
 
 /** Register the five search tools on `server`, bound to `modelsRoot`. */
-export function registerSearchTools(server: McpServer, modelsRoot: string): void {
+export function registerSearchTools(server: ToolRegistry, modelsRoot: string): void {
   server.registerTool(
     "sweep_boundaries",
     {
@@ -131,7 +139,7 @@ export function registerSearchTools(server: McpServer, modelsRoot: string): void
       description: `Score focus strategies for sets of interactive nodes (fire every member every step it can) against a baseline that fires nothing, and flag a set far stronger together than its members alone (search-dominant). Every set up to size \`k\` (default 3) is tried when the budget allows; otherwise sets are sampled and improved by local search. \`nodes\` limits the search to those interactive nodes. \`minSynergy\` (default 1.5) and \`minMargin\` (default 0.2) set the thresholds. ${COMMON_DOC} The summary lists the 10 best sets.`,
       inputSchema: argumentObject({
         ...common,
-        k: argumentInteger.positive().optional(),
+        k: budgetInteger.positive().optional(),
         nodes: z.array(z.string().min(1)).optional(),
         minSynergy: z.number().positive().optional(),
         minMargin: z.number().min(0).optional(),
@@ -165,7 +173,7 @@ export function registerSearchTools(server: McpServer, modelsRoot: string): void
       description: `Search each subsystem's interactive nodes alone and all of them together, and flag a subsystem that makes the others obsolete (search-system-dominance): its best reaches \`dominance\` (default 0.95) of the best gain, and adding any other subsystem's best set gains under \`minMargin\` (default 0.05). ${COMMON_DOC} The summary lists each subsystem's best set and share.`,
       inputSchema: argumentObject({
         ...common,
-        k: argumentInteger.positive().optional(),
+        k: budgetInteger.positive().optional(),
         dominance: z.number().positive().max(1).optional(),
         minMargin: z.number().min(0).optional(),
       }),
@@ -178,6 +186,7 @@ export function registerSearchTools(server: McpServer, modelsRoot: string): void
         (model) => compareSystems(model, options),
         (report) => ({
           objective: report.objective.id,
+          mode: report.mode,
           overall: report.overall && {
             nodes: report.overall.nodes,
             score: round(report.overall.score),
@@ -199,9 +208,9 @@ export function registerSearchTools(server: McpServer, modelsRoot: string): void
       description: `Play the model as a greedy player that tries every interactive fire, and doing nothing, by rollout before each step (\`horizon\` steps ahead, default 10, over \`rollouts\` seeds, default 4, up to \`actionsPerStep\` fires, default 1). Reports what it fired, a replayable rule strategy and its score, and flags a player that beats every intended model strategy by \`minMargin\` (default 0.2) as search-unintended-optimum. \`parameters\` and \`overrides\` set the model for the games. ${COMMON_DOC} The summary leaves out the played trace.`,
       inputSchema: argumentObject({
         ...common,
-        horizon: argumentInteger.positive().optional(),
-        rollouts: argumentInteger.positive().optional(),
-        actionsPerStep: argumentInteger.positive().optional(),
+        horizon: budgetInteger.positive().optional(),
+        rollouts: budgetInteger.positive().optional(),
+        actionsPerStep: budgetInteger.positive().optional(),
         minMargin: z.number().min(0).optional(),
         parameters: argumentRecord(z.number()).optional(),
         overrides: argumentRecord(z.number()).optional(),
@@ -233,11 +242,11 @@ export function registerSearchTools(server: McpServer, modelsRoot: string): void
       description: `Count how many strategies (found sets of interactive nodes, plus the model's strategies) score within \`viable\` (default 0.1) of the best, and flag a narrow space (search-narrow-space) with fewer than \`minViable\` (default 3) or under \`minViableShare\` (default 0.05) viable. The best \`top\` (default 10) are re-scored with each knob at its min and max to list robust strategies and specialists. \`fields\` adds plain numeric fields as knobs. ${COMMON_DOC} The summary lists the viable candidates, robust and specialists.`,
       inputSchema: argumentObject({
         ...common,
-        k: argumentInteger.positive().optional(),
+        k: budgetInteger.positive().optional(),
         viable: z.number().min(0).optional(),
         minViable: argumentInteger.positive().optional(),
         minViableShare: z.number().min(0).max(1).optional(),
-        top: argumentInteger.positive().optional(),
+        top: budgetInteger.positive().optional(),
         fields: z
           .array(argumentObject({ path: z.string().min(1), min: z.number(), max: z.number() }))
           .optional(),
@@ -258,6 +267,8 @@ export function registerSearchTools(server: McpServer, modelsRoot: string): void
           });
           return {
             objective: report.objective.id,
+            mode: report.mode,
+            robustnessLimited: report.robustnessLimited,
             candidates: report.candidates.length,
             viableCount: report.viableCount,
             viable: report.candidates

@@ -28,6 +28,8 @@ export interface SearchOptions {
 
 export const DEFAULT_RUNS = 20;
 export const DEFAULT_MAX_EVALUATIONS = 500;
+/** The most requested engine steps one search may reserve. */
+export const MAX_SEARCH_WORK = 5_000_000;
 
 /** What every analysis returns. */
 export interface SearchResult<Report> {

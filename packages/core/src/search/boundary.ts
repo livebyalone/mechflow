@@ -9,14 +9,9 @@ import type { Finding, Severity } from "../analysis/types.js";
 import type { Model, Strategy } from "../model/types.js";
 import { simulationChecks } from "../sim/checks/index.js";
 import type { SimError } from "../sim/types.js";
-import { Budget } from "./budget.js";
+import { Budget, checkSearchWork, resolveSearchBudget } from "./budget.js";
 import { evaluateCandidate } from "./evaluate.js";
-import {
-  DEFAULT_MAX_EVALUATIONS,
-  type Candidate,
-  type SearchOptions,
-  type SearchResult,
-} from "./types.js";
+import type { Candidate, SearchOptions, SearchResult } from "./types.js";
 
 /** A field override knob: `path` as in the run option `overrides`. */
 export interface FieldKnob {
@@ -165,9 +160,15 @@ interface Problem {
 }
 
 export function boundarySweep(model: Model, options: BoundaryOptions): BoundaryResult {
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, maxEvaluations } = resolvedBudget.budget;
   const knobs = knobsOf(model, options.fields);
   const strategy = options.strategy ?? stackEverything(model);
-  const budget = new Budget(options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS);
+  const plannedSettings = settingsFor(knobs);
+  const workErrors = checkSearchWork(Math.min(maxEvaluations, plannedSettings.length), runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
+  const budget = new Budget(maxEvaluations);
   const explodeAt = options.explodeAt ?? 1e9;
   const explodeFactor = options.explodeFactor ?? 10;
 
@@ -175,7 +176,7 @@ export function boundarySweep(model: Model, options: BoundaryOptions): BoundaryR
   const skipped: string[] = [];
   const problemsAt = new Map<string, Map<string, Problem>>();
   let defaultFinals: Record<string, number> = {};
-  for (const setting of settingsFor(knobs)) {
+  for (const setting of plannedSettings) {
     if (!budget.take()) {
       skipped.push(setting.label);
       continue;

@@ -38,8 +38,8 @@ is healthy.
   subsystems, narrow possibility spaces and broken boundaries as findings.
 - **Make every result replayable.** Each reported strategy, parameter setting
   and seed can be run again with `simulate`, or stepped in the web app.
-- **Keep the cost bounded and visible.** Every search has an evaluation budget
-  that the caller can see and raise.
+- **Keep the cost bounded and visible.** Callers choose an evaluation budget
+  within a separate simulation-work limit.
 - **Use the formats we already have.** Problems are reported as `Finding`s in
   the existing findings panel. Ranked results are reported as plain JSON data,
   which the MCP tools return and the web views plot.
@@ -186,9 +186,21 @@ strategy plus parameter values. Every search takes:
 - `steps`;
 - `maxEvaluations` (default 500).
 
-Each search reports how many evaluations it used. A search that would need
-more evaluations than the budget allows switches from exhaustive to sampled,
-as each analysis describes, and says so in its report.
+The evaluation budget controls the documented sampling and selection policy;
+for example, a boundary sweep reports its skipped settings and the combination
+search reports `mode: "sampled"` when it cannot try every set. In addition,
+each candidate batch must fit **500,000** requested `runs × steps`, and the
+whole call must fit **5,000,000** requested engine steps. Both limits are
+inclusive. Preflight reserves each planned evaluation at `runs × steps`, using
+an upper bound for adaptive work and a single total for all sub-searches and
+rechecks. The optimiser uses its equivalent evaluations below. Early ends do
+not discount the reservation. These are work units, not elapsed-time or memory
+guarantees.
+
+An invalid or unaffordable plan is refused before any simulation. The work
+limits never silently switch a search to sampled mode or reduce the requested
+options. The `evaluationsUsed` field is still in evaluations, not engine
+steps. No budget rejection returns a partial ranking.
 
 All evaluations in one search use the **same derived seeds** (common random
 numbers). Differences between candidates are then differences in strategy, not
@@ -301,14 +313,17 @@ This analysis finds a subsystem that makes the others obsolete.
   not raw scores, so a large baseline does not make every subsystem look
   dominant.
 - **Budget split.** The budget is split evenly between the unrestricted
-  search and one search per subsystem. One evaluation per other subsystem is
-  held back for the "add their best set" checks.
+  search and one search per subsystem, after a provisional reserve of one
+  evaluation per other subsystem. Before starting, the plan must also fit the
+  possible "add their best set" comparisons. The two directions reuse one
+  evaluation of the same pair. The report's `mode` indicates whether any
+  combination pass sampled.
 - **The overall best** is the best set any of those searches found.
 - **Fire shares** count set members in the unrestricted top 10. This is a
   proxy for fires.
 - **When nothing is reported.** A model with fewer than two subsystems that
-  have interactive nodes raises no finding. So does a check that runs out
-  of budget.
+  have interactive nodes raises no finding. Insufficient budget for the
+  planned comparisons is an error, not a negative finding.
 
 ### Optimiser player (`search-unintended-optimum`)
 
@@ -346,10 +361,11 @@ This analysis shows what the design actually rewards.
   round that prefers doing nothing ends the step's choices.
 - **The played trace** is the first game, made with `createRun`. Its fires
   appear as `firedByHand`.
-- **Budget.** The cost is `(interactive nodes + 1) × rollouts × horizon ×
-  actionsPerStep` evaluations for the games, plus one each for the derived
-  strategy and every intended strategy. A request over `maxEvaluations` is
-  refused with an error before any work is done, rather than cut short.
+- **Budget.** The reserved evaluation count is `2 + intended strategies +
+  (interactive nodes + 1) × rollouts × horizon × actionsPerStep`. The first
+  two evaluations cover the played games and a possible derived strategy. The
+  reservation times `runs × steps` is the total requested work. A request
+  over either limit is refused before any game or rollout, not cut short.
 - **The derived strategy** lists the fired nodes, most fired first, with no
   `when`. Its own score is reported, because it can differ from the
   player's.
@@ -381,7 +397,9 @@ strategies into robust and specialist.
 - **Budget order.** The robustness pass is budgeted first:
   `min(top, budget / 2 / settings)` candidates times the settings. Then one
   evaluation goes to each model strategy. The candidate search gets the
-  rest.
+  rest, or the tool refuses when it cannot cover the required passes.
+  `mode` reports the candidate search mode, and `robustnessLimited` reports
+  when the caller's evaluation budget reduces the robustness pass.
 - **Settings** are the defaults plus each knob alone at its min and max.
   These are the boundary sweep's single-knob settings, built with the same
   helper. A model with no knobs skips the robustness pass.

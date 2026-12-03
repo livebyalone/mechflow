@@ -7,11 +7,13 @@
 
 import type { Model } from "../model/types.js";
 import { deriveSeed } from "./rng.js";
-import { failedRunDiagnostic, simulate, type RunOptions } from "./run.js";
+import { failedRunDiagnostic, MAX_STEPS, simulate, type RunOptions } from "./run.js";
 import type { RunEnd, SimError, Trace } from "./types.js";
 
 /** The most runs one batch may take. */
 export const MAX_RUNS = 10_000;
+/** The most requested runs × steps one batch may reserve. */
+export const MAX_BATCH_WORK = 500_000;
 
 export interface MonteCarloOptions
   extends Pick<RunOptions, "interactive" | "strategy" | "parameters" | "overrides"> {
@@ -56,6 +58,18 @@ export interface MonteCarloResult {
 export type MonteCarloResultOrErrors =
   { ok: true; result: MonteCarloResult } | { ok: false; errors: SimError[] };
 
+/** Check the requested upper bound before any run or result-array allocation. */
+export function checkBatchWork(runs: number, steps: number): SimError[] {
+  const work = runs * steps;
+  if (!Number.isSafeInteger(work)) {
+    return [{ path: "options", code: "WORK_OVERFLOW", message: "runs × steps exceeds the safe integer range" }];
+  }
+  if (work > MAX_BATCH_WORK) {
+    return [{ path: "options", code: "BATCH_WORK_EXCEEDED", message: "runs × steps exceeds the per-batch work budget" }];
+  }
+  return [];
+}
+
 export function monteCarlo(model: Model, options: MonteCarloOptions): MonteCarloResultOrErrors {
   const { seed, runs, steps } = options;
   if (!(Number.isInteger(runs) && runs >= 1 && runs <= MAX_RUNS)) {
@@ -72,6 +86,14 @@ export function monteCarlo(model: Model, options: MonteCarloOptions): MonteCarlo
       errors: [{ path: "options.seed", message: "seed must be a whole number" }],
     };
   }
+  if (!(Number.isInteger(steps) && steps >= 1 && steps <= MAX_STEPS)) {
+    return {
+      ok: false,
+      errors: [{ path: "options.steps", message: `steps must be a whole number from 1 to ${MAX_STEPS}` }],
+    };
+  }
+  const workErrors = checkBatchWork(runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
 
   const traces: Trace[] = [];
   for (let i = 0; i < runs; i++) {

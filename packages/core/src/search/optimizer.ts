@@ -19,12 +19,8 @@ import {
   resolveObjective,
   type ResolvedObjective,
 } from "./evaluate.js";
-import {
-  DEFAULT_MAX_EVALUATIONS,
-  DEFAULT_RUNS,
-  type SearchOptions,
-  type SearchResult,
-} from "./types.js";
+import { checkedProduct, checkSearchWork, evaluationBudgetError, resolveSearchBudget } from "./budget.js";
+import type { SearchOptions, SearchResult } from "./types.js";
 
 export interface OptimizerOptions extends SearchOptions {
   /** Steps each rollout plays ahead; default 10. */
@@ -72,12 +68,17 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
   const resolved = resolveObjective(model, options.objective);
   if (!resolved.ok) return resolved;
   const objective = resolved.resolved.objective;
-  const { horizon, rollouts, actionsPerStep, minMargin } = { ...OPTIMIZER_DEFAULTS, ...options };
-  const runs = options.runs ?? DEFAULT_RUNS;
-  const { steps, seed } = options;
-  const maxEvaluations = options.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS;
+  const resolvedBudget = resolveSearchBudget(options);
+  if (!resolvedBudget.ok) return resolvedBudget;
+  const { runs, steps, seed, maxEvaluations } = resolvedBudget.budget;
+  const {
+    horizon = OPTIMIZER_DEFAULTS.horizon,
+    rollouts = OPTIMIZER_DEFAULTS.rollouts,
+    actionsPerStep = OPTIMIZER_DEFAULTS.actionsPerStep,
+    minMargin = OPTIMIZER_DEFAULTS.minMargin,
+  } = options;
   for (const [key, value] of Object.entries({ horizon, rollouts, actionsPerStep })) {
-    if (!(Number.isInteger(value) && value >= 1)) {
+    if (!(Number.isSafeInteger(value) && value >= 1)) {
       return {
         ok: false,
         errors: [
@@ -89,6 +90,28 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
 
   const valid = validateModel(model);
   if (!valid.ok) return { ok: false, errors: valid.errors };
+  const actions = valid.model.nodes
+    .filter((n) => "activation" in n && n.activation === "interactive")
+    .map((n) => n.id)
+    .sort();
+  const intended = (model.strategies ?? []).filter((s) => s.intended);
+
+  // One game batch, every configured rollout, every intended strategy, and
+  // one reserved batch for the possible derived strategy. No early-end credit.
+  const rolloutCost = checkedProduct([actions.length + 1, rollouts, horizon, actionsPerStep]);
+  const comparisonCost = 2 + intended.length;
+  if (rolloutCost === null || rolloutCost > Number.MAX_SAFE_INTEGER - comparisonCost) {
+    return { ok: false, errors: [{
+      path: "options", code: "WORK_OVERFLOW", message: "optimiser work exceeds the safe integer range",
+    }] };
+  }
+  const needed = rolloutCost + comparisonCost;
+  if (needed > maxEvaluations) {
+    return evaluationBudgetError("maxEvaluations is too small for the optimiser plan; lower rollouts or horizon");
+  }
+  const workErrors = checkSearchWork(needed, runs, steps);
+  if (workErrors.length > 0) return { ok: false, errors: workErrors };
+
   const prepared = prepareModel(valid.model, {
     seed,
     ...(options.parameters ? { parameters: options.parameters } : {}),
@@ -100,30 +123,6 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
   const engine = created.engine;
   const parameters: Record<string, number> = {};
   for (const p of prepared.model.parameters ?? []) parameters[p.id] = p.value;
-
-  const actions = prepared.model.nodes
-    .filter((n) => "activation" in n && n.activation === "interactive")
-    .map((n) => n.id)
-    .sort();
-  const intended = (model.strategies ?? []).filter((s) => s.intended);
-
-  // The cost, in equivalent evaluations of runs × steps engine steps: each
-  // step of each game plays every action and doing nothing, over every
-  // rollout, for `horizon` steps, once per fire chosen. Then one evaluation
-  // per intended strategy and one for the derived strategy.
-  const rolloutCost = (actions.length + 1) * rollouts * horizon * actionsPerStep;
-  const needed = 1 + rolloutCost + intended.length + 1;
-  if (needed > maxEvaluations) {
-    return {
-      ok: false,
-      errors: [
-        {
-          path: "options.maxEvaluations",
-          message: `the optimiser needs ${needed} evaluations with these options; raise maxEvaluations or lower rollouts or horizon`,
-        },
-      ],
-    };
-  }
 
   const fires = new Map<string, number>(actions.map((id) => [id, 0]));
   const measures: number[] = [];

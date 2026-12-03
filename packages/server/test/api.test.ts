@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import type { ServerResponse } from "node:http";
+import { request as httpRequest, type ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, PACKAGE } from "../src/index.js";
 import {
@@ -137,6 +137,62 @@ async function request(
   }
   return { status: res.status, body: text, json };
 }
+
+describe("HTTP request body budget", () => {
+  function requestChunks(method: string, path: string, chunks: Buffer[]): Promise<{ status: number; text: string }> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest(base + path, { method }, (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { text += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode!, text }));
+        res.on("error", reject);
+      });
+      req.on("error", reject);
+      for (const chunk of chunks) req.write(chunk);
+      req.end();
+    });
+  }
+
+  it("keeps an original UTF-8 YAML character split across raw body chunks", async () => {
+    const yaml = VALID_MODEL.replace("Test Model", "库存");
+    const bytes = Buffer.from(yaml);
+    const split = bytes.indexOf(Buffer.from("库")) + 1;
+    const file = join(modelsRoot, "chunked.yaml");
+    try {
+      const res = await requestChunks("PUT", "/api/models/chunked.yaml", [bytes.subarray(0, split), bytes.subarray(split)]);
+      expect(res.status).toBe(200);
+      expect(readFileSync(file, "utf8")).toBe(yaml);
+    } finally { rmSync(file, { force: true }); }
+  });
+
+  it("rejects invalid UTF-8 without creating the model", async () => {
+    const raw = Buffer.concat([Buffer.from(VALID_MODEL + "# "), Buffer.from([0xff])]);
+    const res = await fetch(base + "/api/models/invalid-utf8.yaml", { method: "PUT", body: new Uint8Array(raw) });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: "INVALID_UTF8" });
+    expect(existsSync(join(modelsRoot, "invalid-utf8.yaml"))).toBe(false);
+  });
+
+  it("allows exactly 8 MiB of chunked JSON bytes and refuses one more before mutating", async () => {
+    const max = 8 * 1024 * 1024;
+    const payload = Buffer.alloc(max + 1, " ");
+    const postFolder = (path: string, size: number) => {
+      const prefix = payload.write(JSON.stringify({ path, note: "库存" }));
+      return requestChunks("POST", "/api/folders", [payload.subarray(0, prefix), payload.subarray(prefix, size)]);
+    };
+    try {
+      expect((await postFolder("BodyLimit", max)).status).toBe(201);
+      const res = await postFolder("OverLimit", max + 1);
+      expect(res.status).toBe(413);
+      expect(JSON.parse(res.text)).toMatchObject({ code: "REQUEST_BODY_TOO_LARGE" });
+      expect(res.text).not.toContain("OverLimit");
+      expect(existsSync(join(modelsRoot, "OverLimit"))).toBe(false);
+    } finally {
+      for (const dir of ["BodyLimit", "OverLimit"]) rmSync(join(modelsRoot, dir), { recursive: true, force: true });
+    }
+  });
+});
 
 describe("package", () => {
   it("exposes its package name", () => {

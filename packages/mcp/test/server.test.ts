@@ -270,12 +270,10 @@ describe("patch_model", () => {
     expect(updated.isError).toBe(false);
     expect(readFileSync(path.join(root, "model.yaml"), "utf8")).toContain("name: New Shop");
 
-    const invalid = await callTool("patch_model", {
+    await expect(callTool("patch_model", {
       path: "model.yaml",
       operations: [{ op: "update_node", id: "shop", node: ["invalid"] }],
-    });
-    expect(invalid.isError).toBe(true);
-    expect(invalid.text).toContain("Input validation error");
+    })).rejects.toMatchObject({ code: -32602, data: { code: "INVALID_ARGUMENT", field: "operations" } });
   });
 
   it("applies operations, validates, and writes the serialized model", async () => {

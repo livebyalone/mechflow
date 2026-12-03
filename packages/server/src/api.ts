@@ -92,16 +92,32 @@ function requireSourceVersion(res: ServerResponse, ifMatch?: string, ifNoneMatch
   return true;
 }
 
-/** Read the full request body as UTF-8 text. */
-export function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let data = "";
-    req.on("data", (chunk) => {
-      data += chunk;
-    });
-    req.on("end", () => resolve(data));
-    req.on("error", reject);
-  });
+const MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
+
+class RequestBodyError extends Error {
+  constructor(readonly status: 400 | 413, readonly code: string, message: string) { super(message); }
+}
+
+async function readBodyBytes(
+  req: IncomingMessage, limit: number, overflowCode: string, overflowMessage: string,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  // Do not destroy the socket when leaving the iterator early: the caller
+  // still needs to send a 413 before closing the connection.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    if (chunk.length > limit - bytes) throw new RequestBodyError(413, overflowCode, overflowMessage);
+    bytes += chunk.length;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, bytes);
+}
+
+/** Decode once, after counting the original body bytes. Preserve a YAML BOM. */
+export async function readBody(req: IncomingMessage): Promise<string> {
+  const body = await readBodyBytes(req, MAX_HTTP_BODY_BYTES, "REQUEST_BODY_TOO_LARGE", "request body is too large");
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body); }
+  catch { throw new RequestBodyError(400, "INVALID_UTF8", "request body is not valid UTF-8"); }
 }
 
 /** Reduce an HTTP header to a single string, or undefined when absent. */
@@ -391,19 +407,6 @@ export function putBodyToYaml(
 
 const API_MODELS_PREFIX = "/api/models/";
 
-function readArchiveBody(req: IncomingMessage): Promise<Uint8Array | null> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    req.on("data", (chunk: Buffer) => {
-      bytes += chunk.length;
-      if (bytes <= MAX_ARCHIVE_BYTES) chunks.push(chunk);
-    });
-    req.on("end", () => resolve(bytes > MAX_ARCHIVE_BYTES ? null : Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
 /**
  * The router. API routes live under `/api/models` and `/api/folders`; everything else is served
  * as static files from `webDist` with SPA fallback. Unknown methods get 405.
@@ -445,15 +448,9 @@ export function createRequestHandler(
           return;
         }
         if (method === "POST") {
-          const body = await readArchiveBody(req);
-          if (body === null) return sendError(res, 413, "archive is too large");
-          try {
-            const path = importArchive(modelsRoot, body, query.get("game") ?? undefined);
-            sendJson(res, 201, { path });
-          } catch (error) {
-            if (error instanceof ArchiveError) return sendError(res, error.status, error.message);
-            throw error;
-          }
+          const body = await readBodyBytes(req, MAX_ARCHIVE_BYTES, "ARCHIVE_UPLOAD_TOO_LARGE", "archive is too large");
+          const path = importArchive(modelsRoot, body, query.get("game") ?? undefined);
+          sendJson(res, 201, { path });
           return;
         }
         return sendError(res, 405, "method not allowed");
@@ -471,8 +468,9 @@ export function createRequestHandler(
       // moves; /delete {path} deletes an empty folder.
       if (pathname === "/api/folders" || pathname === "/api/folders/rename" || pathname === "/api/folders/delete") {
         if (method !== "POST") return sendError(res, 405, "method not allowed");
+        const body = await readBody(req);
         let payload: unknown;
-        try { payload = JSON.parse(await readBody(req)); } catch {
+        try { payload = JSON.parse(body); } catch {
           return sendError(res, 400, "invalid JSON body");
         }
         const { path: folder, to } = (payload ?? {}) as { path?: unknown; to?: unknown };
@@ -492,8 +490,9 @@ export function createRequestHandler(
         const rest = pathname.slice(API_MODELS_PREFIX.length);
         if (method === "POST" && rest.endsWith("/rename")) {
           const base = rest.slice(0, -"/rename".length);
+          const body = await readBody(req);
           let payload: unknown;
-          try { payload = JSON.parse(await readBody(req)); } catch {
+          try { payload = JSON.parse(body); } catch {
             return sendError(res, 400, "invalid JSON body");
           }
           const destination = (payload as { path?: unknown } | null)?.path;
@@ -529,7 +528,12 @@ export function createRequestHandler(
       }
 
       handleStatic(webDist, pathname, res);
-    } catch {
+    } catch (error) {
+      if (error instanceof RequestBodyError) {
+        if (error.status === 413) res.setHeader("connection", "close");
+        return sendError(res, error.status, error.message, error.code);
+      }
+      if (error instanceof ArchiveError) return sendError(res, error.status, error.message, error.code);
       sendError(res, 500, "internal error");
     }
   };

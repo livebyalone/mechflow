@@ -37,6 +37,32 @@ replacing directories, nor do they replace authentication or restrict the
 server process's OS privileges. Do not expose the unauthenticated service to
 untrusted clients.
 
+## HTTP request budgets
+
+These body limits are per request, inclusive, and measured in the body bytes
+received by the handler (excluding HTTP framing and headers). The server does
+not use `Content-Length` or decoded character count as the budget measurement.
+
+- `PUT /api/models/<path>`, `POST /api/models/<path>/rename`, and each of
+  `POST /api/folders`, `POST /api/folders/rename`, `POST /api/folders/delete`:
+  **8 MiB**. A larger body returns `413 REQUEST_BODY_TOO_LARGE`. The complete
+  body is decoded as UTF-8 before parsing; invalid encoding returns
+  `400 INVALID_UTF8`, with no replacement characters or write.
+- `POST /api/archive`: **50 MiB** compressed body, **100 MiB** total expanded
+  bytes, **5,000** ZIP entries. The manifest and explicitly stored directory
+  entries count towards both totals (empty directories contribute zero bytes).
+  Implicit parent directories do not count as extra entries. The central
+  directory is checked before inflation; actual output is independently
+  bounded during inflation and lengths and CRCs are checked before publication.
+  The respective `413` codes are `ARCHIVE_UPLOAD_TOO_LARGE`,
+  `ARCHIVE_CONTENT_TOO_LARGE`, and `ARCHIVE_TOO_MANY_ENTRIES`.
+
+A budget rejection never publishes partial files or replaces an existing file.
+Budget and encoding errors return fixed messages and codes, not the rejected
+input or filesystem paths. The version responses below are unchanged. No body
+budget applies to the existing GET or model DELETE routes. There are no HTTP
+simulation, batch, or search routes.
+
 ## Conditional writes
 
 `GET /api/models/<path>` and MCP `read_model` return the same `hash`: SHA-1 of
