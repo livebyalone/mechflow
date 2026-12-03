@@ -30,6 +30,7 @@ let files: Map<string, string>;
 let calls: { path: string; method: string; headers: Headers }[];
 let failNextModelFetch = false;
 let saveBarrier: Promise<void> | null = null;
+let readBarrier: Promise<void> | null = null;
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -46,6 +47,7 @@ beforeEach(() => {
   calls = [];
   failNextModelFetch = false;
   saveBarrier = null;
+  readBarrier = null;
   useAppStore.getState().reset();
   useEditorStore.getState().reset();
   vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -99,6 +101,11 @@ beforeEach(() => {
       }
       files.set(rest, yaml);
       return json({ ok: true, model: parsed.model, hash: `hash-${yaml.length}` });
+    }
+    if (readBarrier) {
+      const barrier = readBarrier;
+      readBarrier = null;
+      await barrier;
     }
     const yaml = files.get(rest);
     if (!yaml) return json({ error: "not found" }, 404);
@@ -222,7 +229,128 @@ describe("model sidebar", () => {
     expect(puts[1]!.headers.get("if-match")).toBe(`hash-${submitted.length}`);
   });
 
+  it.each([false, true])("acknowledges inherited graph edits saved in YAML (YAML also edited: %s)", async (editYaml) => {
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    await act(async () => useEditorStore.getState().applyCommand({
+      apply: (model) => ({ ...model, name: "Graph edit" }),
+      revert: (model) => ({ ...model, name: "Existing" }),
+    }));
+    const savedName = editYaml ? "Edited further in YAML" : "Graph edit";
+    const savedYaml = serializeModelYaml({ ...initial, name: savedName });
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    if (editYaml) fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: savedYaml } });
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe(savedName));
+    expect(useEditorStore.getState()).toMatchObject({
+      model: { name: savedName }, hash: `hash-${savedYaml.length}`, dirty: false,
+    });
+    expect(screen.queryByTestId("graph-conflict")).toBeNull();
+    if (!editYaml) expect(useEditorStore.getState().undoStack).toHaveLength(1);
+  });
+
+  it("does not attach a late YAML save hash to a newly opened YAML draft", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const submitted = serializeModelYaml({ ...initial, name: "Submitted" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: submitted } });
+    const barrier = deferred<void>();
+    saveBarrier = barrier.promise;
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    fireEvent.click(screen.getByTestId("graph-tab"));
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const newDraft = serializeModelYaml({ ...initial, name: "New draft based on the original" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: newDraft } });
+    await act(async () => { barrier.resolve(); });
+    await waitFor(() => expect((screen.getByTestId("save-yaml") as HTMLButtonElement).disabled).toBe(false));
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(newDraft);
+
+    fireEvent.click(screen.getByTestId("save-yaml"));
+    await screen.findByTestId("yaml-conflict");
+    expect(files.get("existing.yaml")).toBe(submitted);
+    const puts = calls.filter((call) => call.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[1]!.headers.get("if-match")).toBe(puts[0]!.headers.get("if-match"));
+  });
+
+  it("leaves a later graph draft on its original base after a YAML write", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    const originalHash = useEditorStore.getState().hash;
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const submitted = serializeModelYaml({ ...initial, name: "Saved YAML" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: submitted } });
+    const barrier = deferred<void>();
+    saveBarrier = barrier.promise;
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    fireEvent.click(screen.getByTestId("graph-tab"));
+    await act(async () => useEditorStore.getState().updateModel({ name: "Later graph draft" }));
+    await act(async () => { barrier.resolve(); });
+    await screen.findByTestId("graph-conflict");
+    expect(useEditorStore.getState()).toMatchObject({
+      model: { name: "Later graph draft" }, hash: originalHash, dirty: true,
+    });
+    expect(useEditorStore.getState().undoStack).toHaveLength(1);
+    expect(files.get("existing.yaml")).toBe(submitted);
+  });
+
+  it("keeps the reviewed watch version when an earlier YAML acknowledgement arrives", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const barrier = deferred<void>();
+    const mockedFetch = vi.mocked(fetch);
+    const respond = mockedFetch.getMockImplementation()!;
+    mockedFetch.mockImplementationOnce(async (...args) => {
+      const reply = await respond(...args); // Write first; delay only its HTTP response.
+      await barrier.promise;
+      return reply;
+    });
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    const remote = serializeModelYaml({ ...initial, name: "New version from watch" });
+    files.set("existing.yaml", remote);
+    await act(async () => FakeWebSocket.instance.emit({ type: "model-changed", path: "existing.yaml" }));
+    await waitFor(() => expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(remote));
+    const draft = serializeModelYaml({ ...initial, name: "Edited the reviewed watch version" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: draft } });
+    await act(async () => { barrier.resolve(); });
+    fireEvent.click(screen.getByTestId("save-yaml"));
+
+    const puts = calls.filter((call) => call.method === "PUT");
+    expect(puts[1]?.headers.get("if-match")).toBe(`hash-${remote.length}`);
+    await waitFor(() => expect(files.get("existing.yaml")).toBe(draft));
+  });
+
+  it("does not discard a YAML draft just because another model was clicked", async () => {
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    files.set("other.yaml", serializeModelYaml({ ...initial, name: "Other" }));
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const draft = serializeModelYaml({ ...initial, name: "Unsent changes" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: draft } });
+
+    fireEvent.click(screen.getByLabelText("other.yaml"));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().selectedPath).toBe("existing.yaml");
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
+  });
+
   it.each([200, 409])("ignores an old YAML %s response after switching models", async (status) => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
     const otherYaml = serializeModelYaml({ ...initial, name: "Other" });
     files.set("other.yaml", otherYaml);
     render(<App />);
@@ -318,6 +446,32 @@ describe("model sidebar", () => {
     const puts = calls.filter((call) => call.method === "PUT");
     expect(puts).toHaveLength(2);
     expect(puts[1]!.headers.get("if-match")).not.toBe(puts[0]!.headers.get("if-match"));
+  });
+
+  it("keeps YAML edited while an explicit conflict reload is pending", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    fireEvent.change(screen.getByTestId("yaml-source"), {
+      target: { value: serializeModelYaml({ ...initial, name: "Conflicting draft" }) },
+    });
+    const remote = serializeModelYaml({ ...initial, name: "Remote update" });
+    files.set("existing.yaml", remote);
+    fireEvent.click(screen.getByTestId("save-yaml"));
+    await screen.findByTestId("yaml-conflict");
+
+    const barrier = deferred<void>();
+    readBarrier = barrier.promise;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    const draft = serializeModelYaml({ ...initial, name: "Edited after reload started" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: draft } });
+    await act(async () => { barrier.resolve(); });
+
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
+    fireEvent.click(screen.getByTestId("save-yaml"));
+    await screen.findByTestId("yaml-conflict");
+    expect(files.get("existing.yaml")).toBe(remote);
   });
 
   it("keeps inherited graph edits on a YAML conflict and blocks model management", async () => {

@@ -337,6 +337,12 @@ export interface EditorState {
   /** Serialize the current model and save it via the API (with If-Match). */
   save: (fetchImpl?: typeof fetch) => Promise<void>;
 
+  /** Apply an acknowledged YAML write only to the matching graph draft and base. */
+  acceptYamlSave: (
+    base: Pick<EditorState, "path" | "session" | "model" | "hash">,
+    saved: { model: Model; yaml: string; hash: string },
+  ) => void;
+
   /** Clear all state (tests). */
   reset: () => void;
 }
@@ -553,6 +559,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       set({ hash: newHash, ...(draftRevision === revision ? { dirty: false } : {}) });
     } finally {
       if (activeSave === request) activeSave = null;
+    }
+  },
+
+  acceptYamlSave: (base, saved) => {
+    const editor = get();
+    if (!editor.path || editor.path !== base.path || !editor.model || editor.session !== base.session ||
+        editor.model !== base.model || editor.hash !== base.hash) return;
+    if (serializeModelYaml(editor.model) === saved.yaml) {
+      // The text is just this graph's snapshot; its undo history still applies.
+      set({ hash: saved.hash, dirty: false });
+    } else {
+      editor.load(editor.path, saved.model, saved.hash);
     }
   },
 

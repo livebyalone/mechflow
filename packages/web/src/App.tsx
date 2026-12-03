@@ -307,6 +307,8 @@ export function App(): JSX.Element {
   }, []);
 
   const openModel = (path: string): void => {
+    if (path !== selectedPath && yamlDraftDirty &&
+        !window.confirm("Switch models and discard unsaved YAML edits?")) return;
     setChosenFolder(parentOf(path));
     void useAppStore.getState().selectModel(path);
   };
@@ -512,6 +514,12 @@ interface OpenModelProps {
   onDraftDirtyChange: (dirty: boolean) => void;
 }
 
+interface YamlRequest {
+  selectionId: number;
+  view: number;
+  revision: number;
+}
+
 function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps): JSX.Element {
   const [tab, setTab] = useState<"graph" | "yaml">("graph");
   const [yamlDraft, setYamlDraft] = useState(loaded.yaml ?? "");
@@ -524,8 +532,9 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   const lastPath = useRef(path);
   const mounted = useRef(false);
   const tabRef = useRef(tab);
+  const yamlView = useRef(0);
   const yamlRevision = useRef(0);
-  const yamlRequest = useRef<{ selectionId: number } | null>(null);
+  const yamlRequest = useRef<YamlRequest | null>(null);
   tabRef.current = tab;
   const yamlDirty = tab === "yaml" && yamlDraft !== yamlBaseline;
   useEffect(() => {
@@ -540,8 +549,9 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
       yamlRequest.current = null;
       setYamlSaving(false);
     }
-    if (!pathChanged && yamlDirty) return;
-    yamlRevision.current = 0;
+    if (!pathChanged && (yamlDirty || loaded.hash === yamlHash)) return;
+    // A watch read that replaces clean text starts a different base, even in the same tab.
+    yamlView.current += 1;
     setYamlDraft(loaded.yaml ?? "");
     setYamlBaseline(loaded.yaml ?? "");
     setYamlEntry(loaded.yaml ?? "");
@@ -551,11 +561,23 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     // A same-path save echo or watch read must not change the user's view.
     if (pathChanged) setTab("graph");
   }, [path, loaded]);
-  const isYamlRequestCurrent = (request: { selectionId: number }): boolean => {
+  const beginYamlRequest = (): YamlRequest => {
+    const request = {
+      selectionId: useAppStore.getState().selectionId,
+      view: yamlView.current,
+      revision: yamlRevision.current,
+    };
+    yamlRequest.current = request;
+    setYamlSaving(true);
+    return request;
+  };
+  const isYamlRequestCurrent = (request: YamlRequest): boolean => {
     const app = useAppStore.getState();
     return mounted.current && yamlRequest.current === request &&
       app.selectionId === request.selectionId && app.selectedPath === path;
   };
+  const isYamlViewCurrent = (request: YamlRequest): boolean =>
+    tabRef.current === "yaml" && yamlView.current === request.view;
   const [selection, setSelection] = useState<{ nodeId?: string; edgeId?: string }>({});
   const handleSelectionChange = (next: { nodeId?: string; edgeId?: string }): void => {
     setSelection((current) => current.nodeId === next.nodeId && current.edgeId === next.edgeId
@@ -570,6 +592,9 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     : loaded.model;
   const showYaml = (): void => {
     if (tab === "yaml") return;
+    yamlView.current += 1;
+    setYamlErrors([]);
+    setYamlConflict(false);
     if (readOnly) { setTab("yaml"); return; }
     const source = useEditorStore.getState().dirty && model ? serializeModelYaml(model) : loaded.yaml ?? "";
     setYamlDraft(source);
@@ -591,27 +616,29 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
       setYamlErrors(parsed.errors.map((error) => `${error.path}: ${error.message}`));
       return;
     }
-    const request = {
-      selectionId: useAppStore.getState().selectionId,
-      revision: yamlRevision.current,
-    };
-    yamlRequest.current = request;
-    setYamlSaving(true);
+    const { session, model: graphAtSubmit } = useEditorStore.getState();
+    const request = beginYamlRequest();
     setYamlErrors([]);
     setYamlConflict(false);
     try {
       const { hash: newHash } = await saveModel(path, snapshot, yamlHash);
       if (!isYamlRequestCurrent(request)) return;
-      // The response belongs to the click-time snapshot, not to any newer text.
-      // New text keeps its dirty state and can use the acknowledged save base.
-      setYamlHash(newHash);
-      setYamlBaseline(snapshot);
-      setYamlEntry(snapshot);
-      if (yamlRevision.current === request.revision && tabRef.current === "yaml") setTab("graph");
+      useEditorStore.getState().acceptYamlSave(
+        { path, session, model: graphAtSubmit, hash: yamlHash },
+        { model: parsed.model, yaml: snapshot, hash: newHash },
+      );
+      // Only text in this YAML view descends from the submitted snapshot.
+      // A reopened view keeps its own text and If-Match base.
+      if (isYamlViewCurrent(request)) {
+        setYamlHash(newHash);
+        setYamlBaseline(snapshot);
+        setYamlEntry(snapshot);
+        if (yamlRevision.current === request.revision) setTab("graph");
+      }
       // Invalidate reads started before this write and review any later external write.
       void useAppStore.getState().selectModel(path);
     } catch (error) {
-      if (!isYamlRequestCurrent(request)) return;
+      if (!isYamlRequestCurrent(request) || !isYamlViewCurrent(request)) return;
       // A conflict never replaces the local draft or its original If-Match base.
       if (error instanceof ConflictError) setYamlConflict(true);
       else setYamlErrors([error instanceof Error ? error.message : String(error)]);
@@ -624,12 +651,12 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   };
   const reloadYaml = async (): Promise<void> => {
     if (yamlRequest.current) return;
-    const request = { selectionId: useAppStore.getState().selectionId };
-    yamlRequest.current = request;
-    setYamlSaving(true);
+    const request = beginYamlRequest();
     try {
       const applied = await useAppStore.getState().selectModel(path);
-      if (!applied || !isYamlRequestCurrent(request)) return;
+      // Discard was requested for the click-time draft only.
+      if (!applied || !isYamlRequestCurrent(request) || !isYamlViewCurrent(request) ||
+          yamlRevision.current !== request.revision) return;
       const { loaded: latest, loadError } = useAppStore.getState();
       if (!latest || loadError) return;
       // Reload discards the old draft (including any inherited graph edits),
@@ -707,7 +734,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   useEffect(() => {
     if (readOnly) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!(event.ctrlKey || event.metaKey)) return;
+      if (tabRef.current !== "graph" || !(event.ctrlKey || event.metaKey)) return;
       const tag = (event.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const key = event.key.toLowerCase();

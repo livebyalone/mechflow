@@ -104,6 +104,14 @@ on the same root. The Web editor keeps the old base on conflict; copy any
 needed local edits, reload the file, and review and reapply changes before
 saving.
 
+A Web save acknowledges the submitted snapshot, not edits made after clicking
+Save. Later edits in the same draft stay unsaved, and an acknowledgement
+cannot replace a reopened model or the reviewed base of a new YAML draft.
+Reload discards only the YAML draft present when Reload was clicked. Switching
+models with unsaved YAML asks before discarding it; switching does not cancel
+an already submitted write. Saving the graph's exact snapshot in YAML keeps
+its undo history.
+
 Model writes use compare-and-swap and no-replace publication. Exclusive
 creation and moves share a short per-name guard with swap staging, including
 when creating a directory at a model-shaped name. Stale-aside recovery
