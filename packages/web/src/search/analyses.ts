@@ -6,11 +6,11 @@ import {
   possibilitySpace,
   type BoundaryReport,
   type DominantReport,
-  type Finding,
   type Model,
   type Objective,
   type OptimizerReport,
   type SearchOptions,
+  type SearchResult,
   type SpaceReport,
   type SystemsReport,
 } from "@mechflow/core";
@@ -45,7 +45,7 @@ export type SearchReport =
   | { analysis: "space"; report: SpaceReport };
 
 export type SearchResponse =
-  | ({ ok: true; findings: Finding[]; evaluationsUsed: number } & SearchReport)
+  | ({ ok: true } & Omit<SearchResult<unknown>, "report"> & SearchReport)
   | { ok: false; error: string };
 
 /**
@@ -65,14 +65,13 @@ export function runSearch(model: Model, request: SearchRequest): SearchResponse 
     const tagged = <A extends Analysis, R>(
       analysis: A,
       result:
-        | { ok: true; result: { findings: Finding[]; report: R; evaluationsUsed: number } }
+        | { ok: true; result: SearchResult<R> }
         | { ok: false; errors: { path: string; message: string }[] },
     ): SearchResponse => {
       if (!result.ok) {
         return { ok: false, error: result.errors.map((e) => `${e.path}: ${e.message}`).join("\n") };
       }
-      const { findings, report, evaluationsUsed } = result.result;
-      return { ok: true, findings, evaluationsUsed, analysis, report } as SearchResponse;
+      return { ok: true, analysis, ...result.result } as SearchResponse;
     };
     switch (request.analysis) {
       case "boundary":

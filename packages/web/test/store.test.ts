@@ -41,6 +41,52 @@ afterEach(() => {
 });
 
 describe("model read generations", () => {
+  it("re-reads the model after a version-mismatched report instead of combining snapshots", async () => {
+    let reads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/models/a.yaml") {
+        return response(++reads === 1 ? opened("Old", "old") : opened("Current", "current"));
+      }
+      if (url === "/api/models/a.yaml/report") {
+        const base = new Headers(init?.headers).get("if-match");
+        if (base === '"old"') return { status: 412, ok: false } as Response;
+        if (base === '"current"') return response(report("Current"));
+        return response(report("Unconditioned"));
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await useAppStore.getState().selectModel("a.yaml");
+    expect(useAppStore.getState()).toMatchObject({
+      loaded: { hash: "current", model: { name: "Current" } },
+      report: { modelName: "Current" },
+    });
+  });
+
+  it("coalesces duplicate watch hints and ignores a superseded list response", async () => {
+    const oldList = deferred<Response>();
+    const pending = deferred<Response>();
+    const fetch = vi.fn((url: string) => {
+      if (url === "/api/models") {
+        const requests = fetch.mock.calls.filter(([path]) => path === url).length;
+        return requests === 1 ? oldList.promise : Promise.resolve(response({ models: ["a.yaml"] }));
+      }
+      if (url.endsWith("/report")) return Promise.resolve(response(report("Current")));
+      return pending.promise;
+    });
+    vi.stubGlobal("fetch", fetch);
+    const store = useAppStore.getState();
+    const listing = store.loadModels();
+    useAppStore.setState({ selectedPath: "a.yaml" });
+    store.modelOnDiskChanged("a.yaml", "new");
+    store.modelOnDiskChanged("a.yaml", "new");
+    pending.resolve(response(opened("Current", "new")));
+    await vi.waitFor(() => expect(useAppStore.getState().loaded?.hash).toBe("new"));
+    oldList.resolve(response({ models: ["obsolete.yaml"] }));
+    await listing;
+    expect(useAppStore.getState().models).toEqual(["a.yaml"]);
+    expect(fetch.mock.calls.filter(([path]) => path === "/api/models/a.yaml")).toHaveLength(1);
+  });
+
   it("ignores an old A read after switching A → B → A", async () => {
     const firstA = deferred<Response>();
     const middleB = deferred<Response>();

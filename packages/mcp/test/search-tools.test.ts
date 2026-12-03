@@ -99,7 +99,11 @@ describe("search tools", () => {
       score: expect.any(Number),
       problems: expect.any(Array),
     });
-    expect(body.evaluationsUsed).toBe(7);
+    expect(body).toMatchObject({
+      evaluationsUsed: 7,
+      budget: { unit: "batch-equivalent", evaluationsReserved: 7, simulationStepsReserved: 1_050 },
+      truncated: false,
+    });
   });
 
   it("find_dominant_combinations flags the multiplying pair", async () => {

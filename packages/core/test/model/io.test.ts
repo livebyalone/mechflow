@@ -56,6 +56,25 @@ describe("parseModelYaml", () => {
     if (reparsed.ok) expect(reparsed.model).toEqual(parsed.model);
   });
 
+  it("drops unknown fields only from the structured v1 representation", () => {
+    const text = YAML.replace("    writes:", "    x-editor-marker: preserve outside Model\n    writes:") +
+      "x-experiment: external metadata\n";
+    const parsed = parseModelYaml(text);
+    if (!parsed.ok) throw new Error("parse failed");
+    expect(parsed.model).not.toHaveProperty("x-experiment");
+    expect(parsed.model.nodes[0]).not.toHaveProperty("x-editor-marker");
+    const serialized = serializeModelYaml(parsed.model);
+    expect(serialized).not.toMatch(/x-experiment|x-editor-marker/);
+    expect(parseModelYaml(serialized)).toEqual(parsed);
+  });
+
+  it("rejects a future version instead of interpreting its fields as v1", () => {
+    const future = YAML.replace("version: 1", "version: 2") + "future-metadata: retain outside Core\n";
+    const parsed = parseModelYaml(future);
+    expect(parsed).toMatchObject({ ok: false, errors: [{ path: "version" }] });
+    expect(parsed).not.toHaveProperty("model");
+  });
+
   it("serializes with a stable key order", () => {
     const out = serializeModelYaml(parseModelYaml(YAML).model);
     const order = [

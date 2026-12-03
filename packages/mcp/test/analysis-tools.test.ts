@@ -64,6 +64,11 @@ afterEach(async () => {
 });
 
 describe("analyze_model", () => {
+  it("returns an explicit partial report when its work limit cannot cover the model", async () => {
+    const { text, isError } = await callTool("analyze_model", { path: "elements.yaml", maxWork: 1 });
+    expect(isError).toBeFalsy();
+    expect(JSON.parse(text)).toMatchObject({ truncated: true, findings: [], incomplete: expect.arrayContaining(["ghost-edges"]) });
+  });
   it("returns a combined report with the expected shape", async () => {
     const { text, isError } = await callTool("analyze_model", { path: "dag.yaml" });
     expect(isError).toBe(false);

@@ -169,6 +169,17 @@ describe("App shell", () => {
     expect(screen.getByTestId("finding").textContent).toContain("Feedback loop");
   });
 
+  it("distinguishes an empty partial analysis from a full report with no findings", async () => {
+    fixtures.reportsByPath["dag.yaml"] = {
+      ...fixtures.reportsByPath["dag.yaml"]!, truncated: true, incomplete: ["bottlenecks"],
+    };
+    render(<App />);
+    await waitForList();
+    clickModel("dag.yaml");
+    expect((await screen.findByTestId("analysis-truncated")).textContent).toContain("bottlenecks");
+    expect(screen.getByTestId("no-findings").textContent).toBe("No findings in the returned results.");
+  });
+
   it("opens the findings filtered to a severity from its summary badge", async () => {
     render(<App />);
     await waitForList();

@@ -83,7 +83,7 @@ so clients cannot correlate that error to a particular call by ID.
 | `patch_model` | Apply structural operations to the reviewed `expectedHash` version, validate, and save once. |
 | `mark_no_interaction` | Record that two nodes deliberately do not interact, silencing the matching ghost-edge finding. Requires `expectedHash`. |
 | `add_interaction` | Add an interaction edge between two nodes (id generated from the endpoints). Requires `expectedHash`. |
-| `analyze_model` | Run the full analysis and return the combined report (summary, findings, matrix, ghost edges). |
+| `analyze_model` | Return the bounded combined report, with evidence kinds and truncation status. `maxWork` can lower the [analysis ceiling](analysis-evidence.md#bounded-combined-report). |
 | `trace_effects` | Depth-bounded trace of a node's effects on downstream nodes. |
 | `list_ghost_edges` | List mechanic/entity pairs that look related but have no interaction edge. |
 | `get_interaction_matrix` | Return the mechanic/entity interaction matrix. |
@@ -165,7 +165,10 @@ The five search tools run the analyses in
   [accounting rules](search-design.md#evaluations-and-budgets).
 - `detail`: `"summary"` (the default) or `"full"`, the whole report.
 
-On success each returns `{ path, findings, report, evaluationsUsed }`. If any
+On success each returns `{ path, findings, report, evaluationsUsed, budget, truncated }`.
+`budget` distinguishes batch equivalents from reserved engine steps; `truncated`
+means the assessment skipped some candidates, settings or robustness checks.
+If any
 run or optimiser rollout fails, the tool returns `{ path, errors }` with
 `isError: true` and no report. Each runtime diagnostic includes `failure`
 with the zero-based `runIndex`, replay `seed`, failed `step`, `stepsRun`, and
@@ -328,7 +331,8 @@ Model, version, and execution errors above are tool results with
 `isError: true`. A well-formed call that cannot fit a work budget also returns
 `isError: true`, with a JSON text object `{ code, errors }` and no report.
 Codes are `BATCH_WORK_EXCEEDED`, `SEARCH_WORK_EXCEEDED`,
-`EVALUATION_BUDGET_EXCEEDED`, and `WORK_OVERFLOW` for unsafe arithmetic.
+`EVALUATION_BUDGET_EXCEEDED`, and `WORK_OVERFLOW` for unsafe work arithmetic.
+`SEARCH_SCORE_OVERFLOW` rejects a non-finite aggregate instead of ranking it.
 
 Invalid UTF-8 or JSON returns JSON-RPC `-32700`; an invalid envelope returns
 `-32600`. Unknown tools return `-32602` (`error.data.code: UNKNOWN_TOOL`).

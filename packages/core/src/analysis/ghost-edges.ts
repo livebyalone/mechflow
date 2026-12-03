@@ -1,5 +1,6 @@
 import type { MechanicNode, Model, Node } from "../model/types.js";
-import type { Check, Finding } from "./types.js";
+import type { AnalysisIndex, Check, Finding } from "./types.js";
+import { analysisMeter, type AnalysisWork } from "./work.js";
 
 export interface GhostReason {
   kind: "sharedWrite" | "sharedRead" | "readWrite" | "sharedTarget";
@@ -30,7 +31,8 @@ function isMechanicOrEntity(node: Node): boolean {
  * a shared neighbour) but have no interaction edge and no intentional-none
  * record. Output is sorted by score (descending) then ids, and stable.
  */
-export function findGhostEdges(model: Model): GhostEdge[] {
+export function findGhostEdges(model: Model, work: AnalysisWork = analysisMeter().scope()): GhostEdge[] {
+  if (!work.take(1 + model.nodes.length + model.edges.length * 2 + model.noInteraction.length)) return [];
   const agents = model.nodes.filter(isMechanicOrEntity);
   const interactionPairs = new Set<string>();
   for (const edge of model.edges) {
@@ -56,17 +58,19 @@ export function findGhostEdges(model: Model): GhostEdge[] {
   }
 
   const result: GhostEdge[] = [];
-  for (let i = 0; i < agents.length; i++) {
+  pairs: for (let i = 0; i < agents.length; i++) {
     for (let j = i + 1; j < agents.length; j++) {
+      if (!work.take()) break pairs;
       const a = agents[i]!;
       const b = agents[j]!;
       const key = [a.id, b.id].sort().join("\u0000");
       if (interactionPairs.has(key) || ignoredPairs.has(key)) continue;
 
+      const nb = neighbours.get(a.id);
+      if (!work.take(4 * (propertyUses(a) + propertyUses(b)) + (nb?.size ?? 0))) break pairs;
       const reasons = collectReasons(a, b);
       let sharesThirdNode = false;
-      const nb = neighbours.get(a.id) ?? new Set<string>();
-      for (const shared of nb) {
+      for (const shared of nb ?? []) {
         if (shared !== b.id && neighbours.get(b.id)?.has(shared)) {
           sharesThirdNode = true;
           break;
@@ -74,6 +78,7 @@ export function findGhostEdges(model: Model): GhostEdge[] {
       }
       if (reasons.length === 0 && !sharesThirdNode) continue;
 
+      if (result.length === 500) { work.truncate(); break pairs; }
       const score = reasons.reduce((sum, r) => sum + WEIGHT[r.kind], 0) + (sharesThirdNode ? 1 : 0);
       result.push({ a: a.id, b: b.id, reasons, score });
     }
@@ -82,12 +87,19 @@ export function findGhostEdges(model: Model): GhostEdge[] {
   return result;
 }
 
+export function propertyUses(node: Node): number {
+  if (node.kind === "mechanic") return node.reads.length + node.writes.length;
+  return node.kind === "entity" ? node.has.length : 0;
+}
+
 function collectReasons(a: Node, b: Node): GhostReason[] {
   const reasons: GhostReason[] = [];
+  const keys = new Set<string>();
   const add = (r: GhostReason): void => {
-    if (!reasons.some((e) => e.kind === r.kind && e.property === r.property && e.target === r.target)) {
-      reasons.push(r);
-    }
+    const key = `${r.kind}:${r.property ?? r.target}`;
+    if (keys.has(key)) return;
+    keys.add(key);
+    reasons.push(r);
   };
 
   const aMech = a.kind === "mechanic" ? a : undefined;
@@ -109,8 +121,9 @@ function collectReasons(a: Node, b: Node): GhostReason[] {
   // mechanic acting on (reading or writing) a property the entity has
   for (const [mech, ent] of [[aMech, bEntity], [bMech, aEntity]] as [MechanicNode | undefined, EntityLike?][]) {
     if (!mech || !ent) continue;
+    const uses = new Set([...mech.writes, ...mech.reads]);
     for (const p of ent.has) {
-      if (mech.writes.includes(p) || mech.reads.includes(p)) add({ kind: "sharedTarget", target: p });
+      if (uses.has(p)) add({ kind: "sharedTarget", target: p });
     }
   }
   return reasons;
@@ -123,28 +136,28 @@ interface EntityLike {
 export const ghostEdgesCheck: Check = {
   id: "ghost-edges",
   name: "Ghost edges (related but unconnected)",
-  run(model) {
-    const ghosts = findGhostEdges(model);
-    const findings: Finding[] = [];
-    for (const g of ghosts) {
-      const a = model.nodes.find((n) => n.id === g.a);
-      const b = model.nodes.find((n) => n.id === g.b);
-      const reasonSummary = summarizeReasons(g.reasons);
-      findings.push({
-        id: `ghost-edges:${[g.a, g.b].sort().join(",")}`,
-        check: "ghost-edges",
-        severity: "warning",
-        title: `${a?.name ?? g.a} and ${b?.name ?? g.b} do not interact but ${reasonSummary}`,
-        detail:
-          `${a?.name ?? g.a} and ${b?.name ?? g.b} appear related (${reasonSummary}) but have no interaction edge.`,
-        nodes: [g.a, g.b],
-        edges: [],
-        data: { reasons: g.reasons, score: g.score },
-      });
-    }
-    return findings;
+  run(model, index, work) {
+    return ghostFindings(findGhostEdges(model, work), index);
   },
 };
+
+export function ghostFindings(ghosts: GhostEdge[], index: AnalysisIndex): Finding[] {
+  return ghosts.map((g) => {
+    const a = index.nodeById.get(g.a)?.name ?? g.a;
+    const b = index.nodeById.get(g.b)?.name ?? g.b;
+    const reasonSummary = summarizeReasons(g.reasons);
+    return {
+      id: `ghost-edges:${[g.a, g.b].sort().join(",")}`,
+      check: "ghost-edges",
+      severity: "warning",
+      title: `${a} and ${b} do not interact but ${reasonSummary}`,
+      detail: `${a} and ${b} appear related (${reasonSummary}) but have no interaction edge.`,
+      nodes: [g.a, g.b],
+      edges: [],
+      data: { reasons: g.reasons, score: g.score },
+    };
+  });
+}
 
 function summarizeReasons(reasons: GhostReason[]): string {
   if (reasons.length === 0) return "share a neighbour";

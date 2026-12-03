@@ -324,15 +324,22 @@ function stageMatchedModel(source: string, yaml: string, ifMatch: string, res: S
   return null;
 }
 
-/** Analyze a model and return the combined report. */
+/** Analyze the same bytes whose version is checked, never a second read. */
 export function handleReport(
   modelsRoot: string,
   modelPath: string,
   res: ServerResponse,
+  ifMatch?: string,
 ): void {
+  if (ifMatch !== undefined && normalizeModelHash(ifMatch) === null) {
+    return sendError(res, 400, "If-Match must be a concrete model hash", "INVALID_VERSION");
+  }
   const entry = resolveModelPath(modelsRoot, modelPath);
   const yaml = entry?.parentExists ? readModelText(entry.absolute) : null;
   if (yaml === null) return sendError(res, 404, "model not found");
+  if (ifMatch !== undefined && !hashesMatch(hashYaml(yaml), ifMatch)) {
+    return sendError(res, 412, "model changed before analysis; read it again", "REPORT_VERSION_CHANGED");
+  }
   const result = parseModelYaml(yaml);
   if (!result.ok) {
     return sendJson(res, 422, { errors: result.errors });
@@ -502,7 +509,7 @@ export function createRequestHandler(
           return;
         }
         if (method === "GET" && rest.endsWith("/report")) {
-          handleReport(modelsRoot, rest.slice(0, -"/report".length), res);
+          handleReport(modelsRoot, rest.slice(0, -"/report".length), res, normalizeHeader(req.headers["if-match"]));
           return;
         }
         if (rest === "") {

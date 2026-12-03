@@ -182,9 +182,9 @@ One **evaluation** is a Monte Carlo batch of one candidate. A candidate is a
 strategy plus parameter values. Every search takes:
 
 - `seed`;
-- `runs` per evaluation (default 20);
-- `steps`;
-- `maxEvaluations` (default 500).
+- `runs` per evaluation (1–1,000, default 20);
+- `steps` (1–100,000);
+- `maxEvaluations` (1–100,000, default 500).
 
 The evaluation budget controls the documented sampling and selection policy;
 for example, a boundary sweep reports its skipped settings and the combination
@@ -199,8 +199,13 @@ guarantees.
 
 An invalid or unaffordable plan is refused before any simulation. The work
 limits never silently switch a search to sampled mode or reduce the requested
-options. The `evaluationsUsed` field is still in evaluations, not engine
-steps. No budget rejection returns a partial ranking.
+options. A successful result carries `budget.unit: "batch-equivalent"`,
+`evaluationLimit`, `evaluationsReserved`, and `simulationStepsReserved`
+(whole-plan reservation at `runs × steps`). `evaluationsUsed` counts batches
+charged (including the optimiser's conservative rollout charge), not physical
+engine steps. `truncated` indicates that the evaluation budget limited
+settings, candidates, or robustness; it does not imply a failure or measure
+statistical confidence. No budget or score rejection returns a partial ranking.
 
 All evaluations in one search use the **same derived seeds** (common random
 numbers). Differences between candidates are then differences in strategy, not

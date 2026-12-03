@@ -154,16 +154,28 @@ describe("HTTP request body budget", () => {
     });
   }
 
-  it("keeps an original UTF-8 YAML character split across raw body chunks", async () => {
-    const yaml = VALID_MODEL.replace("Test Model", "库存");
+  it("keeps CRLF and multibyte YAML text across raw body chunks", async () => {
+    const yaml = VALID_MODEL.replace("Test Model", "库存").replace(/\r?\n/g, "\r\n");
     const bytes = Buffer.from(yaml);
     const split = bytes.indexOf(Buffer.from("库")) + 1;
     const file = join(modelsRoot, "chunked.yaml");
     try {
       const res = await requestChunks("PUT", "/api/models/chunked.yaml", [bytes.subarray(0, split), bytes.subarray(split)]);
       expect(res.status).toBe(200);
-      expect(readFileSync(file, "utf8")).toBe(yaml);
+      expect(readFileSync(file)).toEqual(bytes);
     } finally { rmSync(file, { force: true }); }
+  });
+
+  it("keeps a multibyte JSON folder path across raw body chunks", async () => {
+    const path = "chunked-json/库存";
+    const bytes = Buffer.from(JSON.stringify({ path }));
+    const split = bytes.indexOf(Buffer.from("库")) + 1;
+    try {
+      const res = await requestChunks("POST", "/api/folders", [bytes.subarray(0, split), bytes.subarray(split)]);
+      expect(res.status).toBe(201);
+      expect(JSON.parse(res.text)).toMatchObject({ path });
+      expect(existsSync(join(modelsRoot, path))).toBe(true);
+    } finally { rmSync(join(modelsRoot, "chunked-json"), { recursive: true, force: true }); }
   });
 
   it("rejects invalid UTF-8 without creating the model", async () => {
@@ -516,6 +528,27 @@ describe("GET /api/models/<path>/report", () => {
     expect(report.modelName).toBe("Test Model");
     expect(report.generatedFrom).toMatch(/^[0-9a-f]{8}$/);
     expect(report.summary).toMatchObject({ errors: 0, warnings: 0, infos: 0 });
+  });
+
+  it("only returns a version-conditioned report for the requested YAML snapshot", async () => {
+    const path = "/api/models/report-version.yaml";
+    const file = join(modelsRoot, "report-version.yaml");
+    const reportAt = (hash: string) => fetch(`${base}${path}/report`, {
+      headers: { "if-match": `"${hash}"` },
+    });
+    writeFileSync(file, VALID_MODEL);
+    try {
+      const first = await (await fetch(base + path)).json();
+      const report = await reportAt(first.hash);
+      expect(report.status).toBe(200);
+      expect(await report.json()).toMatchObject({ modelName: "Test Model" });
+      writeFileSync(file, VALID_MODEL.replace("Test Model", "New version"));
+      const stale = await reportAt(first.hash);
+      expect(stale.status).toBe(412);
+      expect(await stale.json()).toMatchObject({ code: "REPORT_VERSION_CHANGED" });
+      const latest = await (await fetch(base + path)).json();
+      expect(await (await reportAt(latest.hash)).json()).toMatchObject({ modelName: "New version" });
+    } finally { rmSync(file, { force: true }); }
   });
 
   it("422s an invalid model", async () => {

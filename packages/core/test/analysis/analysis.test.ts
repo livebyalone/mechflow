@@ -3,6 +3,8 @@ import type { Report } from "../../src/analysis/report.js";
 import { analyzeModel, hashModel } from "../../src/analysis/report.js";
 import { findGhostEdges } from "../../src/analysis/ghost-edges.js";
 import { loadExample } from "../helpers.js";
+import { simulate } from "../../src/sim/run.js";
+import { simulationChecks } from "../../src/sim/checks/index.js";
 
 function ids(report: Report): string[] {
   return report.findings.map((f) => f.id);
@@ -11,19 +13,23 @@ function ids(report: Report): string[] {
 describe("analyzeModel - infinite-loop", () => {
   const report = analyzeModel(loadExample("infinite-loop"));
 
-  it("flags the uncapped conversion loop as an error", () => {
-    expect(report.summary.errors).toBe(1);
-    expect(report.findings).toContainEqual(
-      expect.objectContaining({ id: "infinite-loops:a,b,c", severity: "error" }),
-    );
+  it("flags amplifying conversion topology as a static warning, not proof of unbounded stock", () => {
+    expect(report.findings).toContainEqual(expect.objectContaining({
+      id: "infinite-loops:a,b,c", severity: "warning", evidence: "static",
+    }));
+    expect(report.summary.byCheck["infinite-loops"]).toEqual({ errors: 0, warnings: 1, infos: 0 });
   });
 
-  it("attributes the finding to the infinite-loops check", () => {
-    expect(report.summary.byCheck["infinite-loops"]).toEqual({
-      errors: 1,
-      warnings: 0,
-      infos: 0,
-    });
+  it("does not claim growth for a passive conversion ring without triggers (C01)", () => {
+    const model = loadExample("infinite-loop");
+    for (const node of model.nodes) if (node.kind === "converter") node.activation = "passive";
+    const finding = analyzeModel(model, { checks: ["infinite-loops"] }).findings[0]!;
+    expect(finding).toMatchObject({ severity: "warning", evidence: "static" });
+    expect(finding.detail).toMatch(/activation/i);
+    const result = simulate(model, { seed: 42, steps: 4 });
+    if (!result.ok) throw new Error(JSON.stringify(result.errors));
+    const original = result.trace.steps[0]!.amounts;
+    expect(result.trace.steps.every((step) => Object.keys(original).every((id) => step.amounts[id] === original[id]))).toBe(true);
   });
 });
 
@@ -90,12 +96,22 @@ describe("analyzeModel - hub-spoke", () => {
 describe("analyzeModel - multiplier", () => {
   const report = analyzeModel(loadExample("multiplier"));
 
-  it("flags an unbounded multiplier chain (references self)", () => {
-    expect(ids(report)).toContain("multipliers:a_to_b,b_to_c,c_to_d");
+  it("does not call a multiplier with an unknown static bound unbounded (C02)", () => {
+    const model = loadExample("multiplier");
+    model.edges.find((edge) => edge.id === "a_to_b")!.multiplier = "min(pool_a,2)";
+    model.edges.find((edge) => edge.id === "b_to_c")!.multiplier = "1";
+    model.edges.find((edge) => edge.id === "c_to_d")!.multiplier = "1";
+    const finding = analyzeModel(model, { checks: ["multipliers"] }).findings
+      .find((finding) => finding.id === "multipliers:a_to_b,b_to_c,c_to_d")!;
+    expect(finding.evidence).toBe("static");
+    expect(finding.title).not.toMatch(/^Unbounded/);
+    expect(finding.detail).toContain("does not establish a bound");
   });
 
-  it("flags a chain whose product exceeds the threshold", () => {
-    expect(ids(report)).toContain("multipliers:e_to_f,f_to_g");
+  it("tags a finite constant product as deterministic evidence", () => {
+    expect(report.findings).toContainEqual(expect.objectContaining({
+      id: "multipliers:e_to_f,f_to_g", evidence: "deterministic",
+    }));
   });
 });
 
@@ -103,6 +119,46 @@ describe("analyzeModel - dag", () => {
   it("produces no findings for an acyclic model", () => {
     const report = analyzeModel(loadExample("dag"));
     expect(report.summary.errors + report.summary.warnings + report.summary.infos).toBe(0);
+  });
+});
+
+it("marks findings from a finite trace as dynamic evidence", () => {
+  const model = loadExample("starvation");
+  const result = simulate(model, { seed: 42, steps: 50 });
+  if (!result.ok) throw new Error(JSON.stringify(result.errors));
+  const findings = simulationChecks(result.trace, model);
+  expect(findings).toContainEqual(expect.objectContaining({ check: "sim-starvation", evidence: "dynamic" }));
+});
+
+describe("bounded reports", () => {
+  it("reports when some structurally valid cycles were not enumerated", () => {
+    const model = loadExample("dag");
+    model.nodes = Array.from({ length: 6 }, (_, i) => ({ id: `p${i}`, name: `P${i}`, kind: "pool", start: 0 }));
+    model.edges = model.nodes.flatMap((a) => model.nodes.filter((b) => b !== a).map((b) => ({
+      id: `${a.id}_${b.id}`, kind: "flow" as const, from: a.id, to: b.id, rate: "1",
+    })));
+    const report = analyzeModel(model, { checks: ["feedback-loops"] });
+    expect(report.findings).toHaveLength(50);
+    expect(report.incomplete).toEqual(["feedback-loops"]);
+  });
+
+  it("marks omitted checks and artifacts under a small work limit", () => {
+    const model = loadExample("elements");
+    const report = analyzeModel(model, { maxWork: 1 });
+    expect(report).toMatchObject({ truncated: true, findings: [], matrix: { ids: [], cells: [] }, ghostEdges: [] });
+    expect(report.incomplete).toEqual(expect.arrayContaining(["matrix", "ghost-edges", "feedback-loops"]));
+    expect(report.workUsed).toBeLessThanOrEqual(1);
+  });
+
+  it("bounds findings deterministically and only summarizes the returned findings", () => {
+    const model = loadExample("elements");
+    const report = analyzeModel(model, { maxFindings: 1 });
+    expect(report.truncated).toBe(true);
+    expect(report.findings).toHaveLength(1);
+    const { errors, warnings, infos } = report.summary;
+    expect(errors + warnings + infos).toBe(1);
+    expect(report).toEqual(analyzeModel(model, { maxFindings: 1 }));
+    expect(analyzeModel(model).truncated).toBe(false);
   });
 });
 

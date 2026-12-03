@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { focusStrategy, type Model, type Objective, type Strategy } from "@mechflow/core";
+import { focusStrategy, MAX_RUNS, MAX_SEARCH_EVALUATIONS, MAX_STEPS, type Model, type Objective, type Strategy } from "@mechflow/core";
 import {
   ANALYSES,
   ANALYSIS_LABELS,
@@ -123,9 +123,9 @@ export function SearchPanel({ model }: { model: Model }): JSX.Element {
             <span style={muted}>at the end of the run</span>
           </>
         )}
-        <NumberField label="Steps" testId="search-steps" value={steps} onChange={setSteps} />
-        <NumberField label="Runs" testId="search-runs" value={runs} onChange={setRuns} />
-        <NumberField label="Budget" testId="search-budget" value={budget} onChange={setBudget} />
+        <NumberField label="Steps" testId="search-steps" value={steps} max={MAX_STEPS} onChange={setSteps} />
+        <NumberField label="Runs" testId="search-runs" value={runs} max={MAX_RUNS} onChange={setRuns} />
+        <NumberField label="Budget" testId="search-budget" value={budget} max={MAX_SEARCH_EVALUATIONS} onChange={setBudget} />
         <span style={muted}>Seed {seed}</span>
         {/* Distinct keys keep these separate elements: reusing one would turn
             Cancel back into a submit button before its click's default action,
@@ -181,6 +181,7 @@ function NumberField(props: {
   label: string;
   testId: string;
   value: number;
+  max: number;
   onChange: (value: number) => void;
 }): JSX.Element {
   return (
@@ -189,6 +190,7 @@ function NumberField(props: {
       <input
         type="number"
         min={1}
+        max={props.max}
         data-testid={props.testId}
         value={props.value}
         onChange={(e) => props.onChange(Math.max(1, Math.floor(Number(e.target.value)) || 1))}
@@ -222,7 +224,9 @@ function Results({ result }: { result: Extract<SearchResponse, { ok: true }> }):
       <p data-testid="search-summary" style={muted}>
         {findings === 0 ? "No findings" : `${findings} finding${findings === 1 ? "" : "s"}`},{" "}
         {result.evaluationsUsed} evaluations.
+        {result.budget && ` ${result.budget.simulationStepsReserved} simulation steps reserved.`}
         {sampled && " Candidates sampled due to the evaluation budget."}
+        {result.truncated && !sampled && " The evaluation budget limited coverage."}
         {result.analysis === "space" && result.report.robustnessLimited &&
           " Robustness checks limited by the evaluation budget."}
       </p>

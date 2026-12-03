@@ -6,15 +6,17 @@ The web server still defaults to `./models`. The configured directory itself
 must not be a symbolic link or junction. A missing or unavailable directory
 lists no models and is not created by a model write.
 
-- Use root-relative IDs, such as `Economy/库存.yml`. Both listings emit `/`;
-  model path inputs also accept `\` as a separator for existing clients. Names
-  can include Unicode and internal spaces. Absolute paths, empty or dot
+- Use root-relative IDs, such as `Economy/库存.yml`. HTTP/MCP listings and
+  WebSocket `model-changed` and `model-removed` events use `/` on every host.
+  Model path inputs also accept `\` as a separator for existing clients.
+  Names can include Unicode and internal spaces. Absolute paths, empty or dot
   segments, nonportable filesystem names, and private staging names are not
   model IDs.
 - Only ordinary `.yaml` / `.yml` files (case-insensitive suffix) are models.
   The same check applies to listings, reads, reports, simulation, search, and
   writes. A YAML file that fails model validation is still readable in its
-  original text; writes still require a valid model.
+  original text; writes still require a valid model. See [version compatibility
+  and migration review](model-compatibility.md).
 - Every existing component below the root is checked before use. Links,
   including Windows junctions, are not accepted even if their target is inside
   the project. Ordinary hard links are excluded too. The writer may briefly
@@ -25,7 +27,8 @@ lists no models and is not created by a model write.
   and model files; unsupported members reject the operation rather than
   producing a partial backup. ZIP import likewise accepts model files, folder
   entries and the existing manifest. It does not rewrite an archive or its
-  source files. Empty folders and original YAML bytes are preserved.
+  source files. Empty folders and original YAML bytes are preserved. See the
+  [backup and recovery runbook](model-backup.md) for limits and verification.
 
 HTTP hides disallowed read paths behind “model not found” and refuses invalid
 write paths. MCP returns a tool error without exposing the filesystem path.
@@ -103,6 +106,22 @@ ones. Do not use an older server or MCP process with unconditional writes
 on the same root. The Web editor keeps the old base on conflict; copy any
 needed local edits, reload the file, and review and reapply changes before
 saving.
+
+## Live updates and report snapshots
+
+The Web client retries a lost WebSocket connection (250 ms, doubling up to
+4 s). On connection it re-reads the list and the selected model; notifications
+are hints, not file contents. Reconciliation does not rebase or discard a
+local draft. If the open file disappears, the last snapshot and draft stay
+open for copying; save is unavailable until the file can be read again.
+Closing a missing model with unsaved edits requires confirmation.
+
+`GET /api/models/<path>/report` still returns a report without requiring a
+condition. To pair it with an opened model, send that model's content hash in
+`If-Match` (the same concrete-hash syntax as writes). If the bytes have changed,
+the server returns `412 REPORT_VERSION_CHANGED` instead of the wrong report.
+The Web client retries the paired read once and never attaches a mismatched
+report. The file hash is not the report's `generatedFrom` model token.
 
 A Web save acknowledges the submitted snapshot, not edits made after clicking
 Save. Later edits in the same draft stay unsaved, and an acknowledgement

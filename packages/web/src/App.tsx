@@ -16,8 +16,8 @@ import { ChartPanel } from "./panels/ChartPanel.js";
 import { SearchPanel } from "./panels/SearchPanel.js";
 import { useSearchFindings } from "./state/search.js";
 import { useSimulationFindings } from "./state/run.js";
-import { parseModelYaml, serializeModelYaml, type Model, type ReportSummary } from "@mechflow/core";
-import type { ModelWatchEvent } from "./types.js";
+import { parseModelYaml, serializeModelYaml, type Model, type Report, type ReportSummary } from "@mechflow/core";
+import { subscribeModelWatch } from "./api/watch.js";
 import { useTheme } from "./theme.js";
 
 /**
@@ -58,7 +58,9 @@ export function App(): JSX.Element {
   const folder = chosenFolder !== null && inGame(chosenFolder) ? chosenFolder : game;
   const tree = useMemo(() => treeOf(game, models, folders), [game, models, folders]);
   const loadingModels = useAppStore((s) => s.loadingModels);
+  const listError = useAppStore((s) => s.listError);
   const loadError = useAppStore((s) => s.loadError);
+  const fileMissing = useAppStore((s) => s.fileMissing);
   const selectedPath = useAppStore((s) => s.selectedPath);
   const loadingSelected = useAppStore((s) => s.loadingSelected);
   const loaded = useAppStore((s) => s.loaded);
@@ -67,8 +69,17 @@ export function App(): JSX.Element {
     setYamlDraftDirty(false);
   }, [selectedPath]);
 
+  const protectingDraft = (): boolean => {
+    const editor = useEditorStore.getState();
+    return yamlDraftDirty || (fileMissing && editor.path === selectedPath && editor.dirty);
+  };
+  const closeMissingModel = (): void => {
+    if (protectingDraft() && !window.confirm("Close the missing model and discard unsaved edits?")) return;
+    useAppStore.getState().clearSelection();
+    useEditorStore.getState().reset();
+  };
   const create = async (): Promise<void> => {
-    if (yamlDraftDirty) { setManagementError("Save or discard YAML changes before creating another model."); return; }
+    if (protectingDraft()) { setManagementError("Save or discard the open draft before creating another model."); return; }
     const name = newName.trim();
     const stem = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     if (!stem) { setManagementError("Enter a model name with letters or numbers."); return; }
@@ -291,24 +302,17 @@ export function App(): JSX.Element {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  useEffect(() => {
-    const ws = new WebSocket("/ws");
-    const onMessage = (event: MessageEvent): void => {
-      const message = JSON.parse(event.data) as ModelWatchEvent;
-      useAppStore.getState()[
-        message.type === "model-changed" ? "handleModelChanged" : "handleModelRemoved"
-      ](message.path);
-    };
-    ws.addEventListener("message", onMessage);
-    return () => {
-      ws.removeEventListener("message", onMessage);
-      ws.close();
-    };
-  }, []);
+  useEffect(() => subscribeModelWatch(() => {
+    const app = useAppStore.getState();
+    void app.loadModels();
+    void app.reload();
+  }, (message) => {
+    useAppStore.getState().modelOnDiskChanged(message.path, message.type === "model-changed" ? message.hash : undefined);
+  }), []);
 
   const openModel = (path: string): void => {
-    if (path !== selectedPath && yamlDraftDirty &&
-        !window.confirm("Switch models and discard unsaved YAML edits?")) return;
+    if (path !== selectedPath && protectingDraft() &&
+        !window.confirm("Switch models and discard unsaved edits?")) return;
     setChosenFolder(parentOf(path));
     void useAppStore.getState().selectModel(path);
   };
@@ -466,7 +470,7 @@ export function App(): JSX.Element {
           </form>
           {managementError && <p role="alert" data-testid="management-error" className="alert">{managementError}</p>}
           {loadingModels && <p data-testid="loading-models" className="muted">Listing…</p>}
-          {loadError && <p data-testid="list-error" className="alert">{loadError}</p>}
+          {listError && <p data-testid="list-error" className="alert">{listError}</p>}
           {dragging && games.some((g) => g !== game && canDrop(g)) && (
             <div className="game-drop" data-testid="game-drop">
               <span className="muted">Drop into another game</span>
@@ -492,10 +496,14 @@ export function App(): JSX.Element {
         {selectedPath === null && <div className="empty-state" data-testid="no-model">Select a model to open.</div>}
         {loadingSelected && <div className="empty-state" data-testid="loading-model">Loading…</div>}
         {loadError && selectedPath !== null && (
-          <p data-testid="load-error" className="alert">{loadError}</p>
+          <div data-testid="load-error" className="alert">
+            {loadError}
+            {fileMissing && <button type="button" onClick={closeMissingModel}>Close missing model</button>}
+          </div>
         )}
         {selectedPath !== null && !loadingSelected && loaded !== null && (
-          <OpenModel path={selectedPath} loaded={loaded} report={report} onDraftDirtyChange={setYamlDraftDirty} />
+          <OpenModel path={selectedPath} loaded={loaded} report={report} fileMissing={fileMissing}
+            onDraftDirtyChange={setYamlDraftDirty} />
         )}
       </main>
     </div>
@@ -511,6 +519,7 @@ interface OpenModelProps {
   path: string;
   loaded: LoadedModel;
   report: ReturnType<typeof useAppStore.getState>["report"];
+  fileMissing: boolean;
   onDraftDirtyChange: (dirty: boolean) => void;
 }
 
@@ -520,7 +529,7 @@ interface YamlRequest {
   revision: number;
 }
 
-function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps): JSX.Element {
+function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirtyChange }: OpenModelProps): JSX.Element {
   const [tab, setTab] = useState<"graph" | "yaml">("graph");
   const [yamlDraft, setYamlDraft] = useState(loaded.yaml ?? "");
   const [yamlBaseline, setYamlBaseline] = useState(loaded.yaml ?? "");
@@ -585,23 +594,28 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
   };
   useEffect(() => setSelection({}), [path]);
   const editedModel = useEditorStore((s) => s.model);
-  // 服务端拒绝的原件只能查阅；同路径热更新后也不能用旧画布继续运行或保存。
+  const editorPath = useEditorStore((s) => s.path);
+  const editorHash = useEditorStore((s) => s.hash);
+  const editorDirty = useEditorStore((s) => s.dirty);
+  const [draftReport, setDraftReport] = useState<{ model: Model; report: Report } | null>(null);
+  // A report for the disk snapshot must not be presented as analysis of the draft.
   const readOnly = loaded.model === null;
-  const model = !readOnly && editedModel && useEditorStore.getState().path === path
-    ? editedModel
-    : loaded.model;
+  const showingGraph = !readOnly && editedModel && editorPath === path;
+  const model = showingGraph ? editedModel : loaded.model;
+  const report = showingGraph && (editorDirty || editorHash !== loaded.hash)
+    ? (draftReport?.model === model ? draftReport.report : null) : diskReport;
   const showYaml = (): void => {
     if (tab === "yaml") return;
     yamlView.current += 1;
     setYamlErrors([]);
     setYamlConflict(false);
-    if (readOnly) { setTab("yaml"); return; }
-    const source = useEditorStore.getState().dirty && model ? serializeModelYaml(model) : loaded.yaml ?? "";
+    const graphDraft = editorDirty && editorPath === path ? editedModel : null;
+    if (readOnly && !graphDraft) { setTab("yaml"); return; }
+    const source = graphDraft ? serializeModelYaml(graphDraft) : loaded.yaml ?? "";
     setYamlDraft(source);
     setYamlEntry(source);
     setYamlBaseline(loaded.yaml ?? "");
-    setYamlHash(useEditorStore.getState().dirty && model
-      ? useEditorStore.getState().hash : loaded.hash);
+    setYamlHash(graphDraft ? editorHash : loaded.hash);
     setTab("yaml");
   };
   const showGraph = (): void => {
@@ -609,7 +623,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     setTab("graph");
   };
   const saveYaml = async (): Promise<void> => {
-    if (yamlRequest.current) return;
+    if (fileMissing || yamlRequest.current) return;
     const snapshot = yamlDraft;
     const parsed = parseModelYaml(snapshot);
     if (!parsed.ok) {
@@ -721,12 +735,13 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     setGraphSaveError(null);
   };
 
-  // Arm the re-analysis sink once: after edits, the editor re-runs analyzeModel
-  // (debounced) and delivers the report here to replace the fetched one.
+  // Keep debounced local analysis beside the exact edited model, not in the disk snapshot.
   useEffect(() => {
     useEditorStore.getState().setReportSink((report) => {
-      useAppStore.getState().setReport(report);
+      const { path: editorPath, model } = useEditorStore.getState();
+      if (model && useAppStore.getState().selectedPath === editorPath) setDraftReport({ model, report });
     });
+    return () => useEditorStore.getState().setReportSink(undefined);
   }, []);
 
   // Keyboard shortcuts for the editor: undo / redo / save. Ignored while typing
@@ -742,7 +757,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
         const { path: openPath, model, session: editorSession } = useEditorStore.getState();
         if (!openPath || !model) return;
         event.preventDefault();
-        if (graphSaveRequest.current) return;
+        if (fileMissing || graphSaveRequest.current) return;
         const request = { editorSession, selectionId: useAppStore.getState().selectionId, path: openPath };
         graphSaveRequest.current = request;
         setGraphSaveError(null);
@@ -771,7 +786,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [readOnly]);
+  }, [readOnly, fileMissing]);
 
   // Simulation check findings (the active run and Monte Carlo batch) and
   // search findings join the static analysis findings in one list.
@@ -845,15 +860,20 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
           <span data-testid="no-validation-errors" className="badge badge-ok">✓ Valid</span>}
         {report && <ReportSummary summary={report.summary} onShow={showFindings} />}
       </header>
+      {report?.truncated && <p data-testid="analysis-truncated" className="alert">
+        Partial analysis. Some checks or results were cut short: {report.incomplete?.join(", ") || "analysis limits"}.
+      </p>}
 
       {tab === "yaml" ? (
         <section data-testid="yaml-editor" className="yaml-view">
           <label htmlFor="yaml-source" className="muted">Model YAML</label>
           {readOnly && <>
-            <p className="muted">Read only. Copy this YAML to a separate file to repair it.</p>
+            <p className="muted">{yamlDirty
+              ? "Read only: the file on disk is invalid. You can copy your local draft below."
+              : "Read only. Copy this YAML to a separate file to repair it."}</p>
             {validationDetails}
           </>}
-          <textarea id="yaml-source" data-testid="yaml-source" value={readOnly ? loaded.yaml : yamlDraft}
+          <textarea id="yaml-source" data-testid="yaml-source" value={readOnly && !yamlDirty ? loaded.yaml : yamlDraft}
             readOnly={readOnly} spellCheck={false} rows={24}
             onChange={readOnly ? undefined : (event) => {
               yamlRevision.current += 1;
@@ -868,7 +888,7 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
           </ul>}
           {!readOnly && <div className="yaml-actions">
             <button type="button" data-testid="save-yaml" className="btn-primary" onClick={() => void saveYaml()}
-              disabled={yamlSaving}>Save YAML</button>
+              disabled={yamlSaving || fileMissing}>Save YAML</button>
           </div>}
         </section>
       ) : (
@@ -925,7 +945,9 @@ function OpenModel({ path, loaded, report, onDraftDirtyChange }: OpenModelProps)
                     onSelect={setHighlightedId}
                   />
                 ) : (
-                  <p data-testid="no-findings" className="muted">No findings.</p>
+                  <p data-testid="no-findings" className="muted">
+                    {report?.truncated ? "No findings in the returned results." : "No findings."}
+                  </p>
                 )}
               </div>
               <div role="tabpanel" hidden={dockTab !== "interaction"}>

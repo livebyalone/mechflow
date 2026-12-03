@@ -99,7 +99,7 @@ function modelUrl(path: string): string {
 export async function fetchModels(
   fetchImpl: typeof fetch = fetch,
 ): Promise<ModelList> {
-  const res = await fetchImpl("/api/models");
+  const res = await fetchImpl("/api/models", { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`failed to list models: ${res.status}`);
   }
@@ -139,32 +139,30 @@ export async function deleteFolder(path: string, fetchImpl: typeof fetch = fetch
   if (!res.ok) throw new Error(`failed to delete folder ${path}: ${res.status}`);
 }
 
+export class ModelReadError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ModelReadError";
+  }
+}
+
 /** Fetch a model by repo-relative path. */
 export async function fetchModel(
   path: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ModelResponse> {
-  const res = await fetchImpl(modelUrl(path));
-  if (!res.ok) {
-    throw new Error(`failed to fetch ${path}: ${res.status}`);
-  }
+  const res = await fetchImpl(modelUrl(path), { cache: "no-store" });
+  if (!res.ok) throw new ModelReadError(res.status, `failed to fetch ${path}: ${res.status}`);
   return (await res.json()) as ModelResponse;
 }
 
-/** URL for a model's analysis report. */
-function reportUrl(path: string): string {
-  return `${modelUrl(path)}/report`;
-}
-
-/** Fetch the analysis report for a model by repo-relative path. */
-export async function fetchReport(
-  path: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<Report> {
-  const res = await fetchImpl(reportUrl(path));
-  if (!res.ok) {
-    throw new Error(`failed to fetch report for ${path}: ${res.status}`);
-  }
+/** Fetch the analysis report only for the YAML revision we just read. */
+export async function fetchReport(path: string, hash: string, fetchImpl: typeof fetch = fetch): Promise<Report> {
+  const res = await fetchImpl(`${modelUrl(path)}/report`, {
+    cache: "no-store",
+    headers: { "if-match": `"${hash}"` },
+  });
+  if (!res.ok) throw new ModelReadError(res.status, `failed to fetch report for ${path}: ${res.status}`);
   return (await res.json()) as Report;
 }
 

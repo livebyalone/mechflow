@@ -17,9 +17,10 @@ import {
   measureTrace,
   oriented,
   resolveObjective,
+  scoreOverflow,
   type ResolvedObjective,
 } from "./evaluate.js";
-import { checkedProduct, checkSearchWork, evaluationBudgetError, resolveSearchBudget } from "./budget.js";
+import { checkedProduct, checkSearchWork, evaluationBudgetError, invalidSearchOption, resolveSearchBudget, searchResult } from "./budget.js";
 import type { SearchOptions, SearchResult } from "./types.js";
 
 export interface OptimizerOptions extends SearchOptions {
@@ -88,6 +89,7 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
     }
   }
 
+  if (!Number.isFinite(minMargin) || minMargin < 0) return invalidSearchOption("minMargin", "minMargin must be nonnegative and finite");
   const valid = validateModel(model);
   if (!valid.ok) return { ok: false, errors: valid.errors };
   const actions = valid.model.nodes
@@ -158,6 +160,7 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
     first ??= run.run.trace;
   }
   const { mean, p5, p50, p95 } = spread(measures);
+  if (![mean, p5, p50, p95].every(Number.isFinite)) return scoreOverflow();
   let used = 1 + rolloutCost;
 
   const fired = [...fires.entries()]
@@ -231,22 +234,18 @@ export function optimizePlayer(model: Model, options: OptimizerOptions): Optimiz
 
   return {
     ok: true,
-    result: {
-      findings,
-      report: {
-        objective,
-        score: mean,
-        p5,
-        p50,
-        p95,
-        fires: fired.map(([node, count]) => ({ node, count, perStep: count / totalSteps })),
-        strategy,
-        strategyScore,
-        intended: intendedScores,
-        trace: first!,
-      },
-      evaluationsUsed: used,
-    },
+    result: searchResult<OptimizerReport>(resolvedBudget.budget, needed, used, {
+      objective,
+      score: mean,
+      p5,
+      p50,
+      p95,
+      fires: fired.map(([node, count]) => ({ node, count, perStep: count / totalSteps })),
+      strategy,
+      strategyScore,
+      intended: intendedScores,
+      trace: first!,
+    }, findings),
   };
 }
 
@@ -292,6 +291,7 @@ function choose(
         };
       }
       total += measure.score;
+      if (!Number.isFinite(total)) return { ok: false, error: scoreOverflow().errors[0]! };
     }
     return { ok: true, score: oriented(total / look.rollouts, look.resolved.objective) };
   };

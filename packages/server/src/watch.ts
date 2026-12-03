@@ -29,8 +29,8 @@ export const DEBOUNCE_MS = 100;
 
 /**
  * Watch `modelsRoot`, invoking `onChange` once per debounced change/removal
- * with the model's repo-relative path. Returns a handle whose `close` stops
- * watching and clears pending timers.
+ * with the root-relative model ID (always `/` separated). The handle's `close`
+ * stops watching and clears pending timers.
  */
 export function createWatcher(
   modelsRoot: string,
@@ -41,28 +41,27 @@ export function createWatcher(
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const schedule = (absolute: string): void => {
-    const rel = relative(root, absolute);
-    const id = rel.split(sep).join("/");
+    const id = relative(root, absolute).split(sep).join("/");
     if (modelPathId(id) !== id || !resolveModelPath(root, id)) return;
-    const existing = timers.get(rel);
+    const existing = timers.get(id);
     if (existing) clearTimeout(existing);
     timers.set(
-      rel,
+      id,
       setTimeout(() => {
-        timers.delete(rel);
-        emit(rel);
+        timers.delete(id);
+        emit(id);
       }, DEBOUNCE_MS),
     );
   };
 
-  const emit = (rel: string): void => {
-    const entry = resolveModelPath(root, rel);
+  const emit = (id: string): void => {
+    const entry = resolveModelPath(root, id);
     if (!entry) return;
     const yaml = entry.parentExists ? readModelText(entry.absolute) : null;
     if (yaml !== null) {
-      onChange({ type: "model-changed", path: rel, hash: hashYaml(yaml) });
+      onChange({ type: "model-changed", path: id, hash: hashYaml(yaml) });
     } else {
-      onChange({ type: "model-removed", path: rel });
+      onChange({ type: "model-removed", path: id });
     }
   };
 

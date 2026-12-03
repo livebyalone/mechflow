@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { parseModelYaml, serializeModelYaml, type Model } from "@mechflow/core";
+import { analyzeModel, hashModel, parseModelYaml, serializeModelYaml, type Model } from "@mechflow/core";
 import { App } from "../src/App.js";
 import { useAppStore } from "../src/state/store.js";
 import { useEditorStore } from "../src/state/editor.js";
@@ -14,12 +14,13 @@ class ResizeObserverPolyfill {
 
 class FakeWebSocket {
   static instance: FakeWebSocket;
-  private listener?: (event: { data: string }) => void;
+  private listeners = new Map<string, (event: { data: string }) => void>();
   constructor() { FakeWebSocket.instance = this; }
-  addEventListener(_type: string, listener: (event: { data: string }) => void): void { this.listener = listener; }
-  removeEventListener(): void { this.listener = undefined; }
-  close(): void {}
-  emit(data: unknown): void { this.listener?.({ data: JSON.stringify(data) }); }
+  addEventListener(type: string, listener: (event: { data: string }) => void): void { this.listeners.set(type, listener); }
+  removeEventListener(type: string): void { this.listeners.delete(type); }
+  close(): void { this.dispatch("close"); }
+  emit(data: unknown): void { this.dispatch("message", JSON.stringify(data)); }
+  dispatch(type: string, data = ""): void { this.listeners.get(type)?.({ data }); }
 }
 
 const initial: Model = {
@@ -67,9 +68,11 @@ beforeEach(() => {
       return json({ error: "temporary failure" }, 503);
     }
     if (rest.endsWith("/report")) {
-      return json({ modelName: "Test", generatedFrom: "test", findings: [],
-        summary: { errors: 0, warnings: 0, infos: 0, byCheck: {} },
-        matrix: { ids: [], cells: [] }, ghostEdges: [] });
+      const yaml = files.get(rest.slice(0, -"/report".length));
+      if (!yaml) return json({ error: "not found" }, 404);
+      if (headers.get("if-match") !== `"hash-${yaml.length}"`) return json({ code: "REPORT_VERSION_CHANGED" }, 412);
+      const parsed = parseModelYaml(yaml);
+      return parsed.ok ? json(analyzeModel(parsed.model)) : json({ errors: parsed.errors }, 422);
     }
     if (rest.endsWith("/rename") && method === "POST") {
       const source = rest.slice(0, -"/rename".length);
@@ -320,7 +323,7 @@ describe("model sidebar", () => {
 
     const remote = serializeModelYaml({ ...initial, name: "New version from watch" });
     files.set("existing.yaml", remote);
-    await act(async () => FakeWebSocket.instance.emit({ type: "model-changed", path: "existing.yaml" }));
+    await act(async () => FakeWebSocket.instance.emit({ type: "model-changed", path: "existing.yaml", hash: `hash-${remote.length}` }));
     await waitFor(() => expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(remote));
     const draft = serializeModelYaml({ ...initial, name: "Edited the reviewed watch version" });
     fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: draft } });
@@ -517,16 +520,82 @@ describe("model sidebar", () => {
     expect(files.get("existing.yaml")).toContain("Remote graph");
   });
 
-  it("allows creation after the watched model is removed", async () => {
+  it("reconciles missed changes and retains the unsaved YAML and its original base on reconnect", async () => {
+    const { unmount } = render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    const base = useAppStore.getState().loaded!.hash;
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const draft = serializeModelYaml({ ...initial, name: "Unsent local edits" });
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: draft } });
+    const disconnected = FakeWebSocket.instance;
+    disconnected.dispatch("close");
+    const remote = serializeModelYaml({ ...initial, name: "New version while disconnected" });
+    files.set("existing.yaml", remote);
+    files.set("new.yaml", serializeModelYaml(initial));
+    await waitFor(() => expect(FakeWebSocket.instance).not.toBe(disconnected), { timeout: 2_000 });
+    const reconnected = FakeWebSocket.instance;
+    reconnected.dispatch("open");
+    await screen.findByLabelText("new.yaml");
+    await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("New version while disconnected"));
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
+    fireEvent.click(screen.getByTestId("save-yaml"));
+    await screen.findByTestId("yaml-conflict");
+    expect(calls.find((call) => call.method === "PUT")?.headers.get("if-match")).toBe(base);
+    expect(files.get("existing.yaml")).toBe(remote);
+    const callsBefore = calls.length;
+    unmount();
+    reconnected.dispatch("open");
+    reconnected.emit({ type: "model-removed", path: "existing.yaml" });
+    expect(calls).toHaveLength(callsBefore);
+  });
+
+  it("does not replace the disk report with a local graph draft's analysis", async () => {
     render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    await screen.findByTestId("open-model");
+    await act(async () => useEditorStore.getState().applyCommand({
+      apply: (model) => ({ ...model, name: "Edited graph" }),
+      revert: (model) => model,
+    }));
+    expect(screen.queryByTestId("report-summary")).toBeNull();
+    await screen.findByTestId("report-summary");
+    const disk = useAppStore.getState();
+    expect(disk.report?.generatedFrom).toBe(hashModel(disk.loaded!.model!));
+    expect(disk.report?.modelName).toBe("Existing");
+  });
+
+  it("cancels a scheduled reconnect when the view is closed", async () => {
+    const { unmount } = render(<App />);
     await screen.findByLabelText("existing.yaml");
-    fireEvent.click(screen.getByLabelText("existing.yaml"));
+    vi.useFakeTimers();
+    try {
+      const socket = FakeWebSocket.instance;
+      socket.dispatch("close");
+      unmount();
+      vi.advanceTimersByTime(4_000);
+      expect(FakeWebSocket.instance).toBe(socket);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps a YAML draft after remote deletion until the user closes it", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
     await screen.findByTestId("open-model");
     fireEvent.click(screen.getByTestId("yaml-tab"));
     fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: "changed" } });
     files.delete("existing.yaml");
     FakeWebSocket.instance.emit({ type: "model-removed", path: "existing.yaml" });
-    await screen.findByTestId("no-model");
+    const close = await screen.findByRole("button", { name: "Close missing model" });
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe("changed");
+    expect((screen.getByTestId("save-yaml") as HTMLButtonElement).disabled).toBe(true);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      fireEvent.click(close);
+      expect(screen.getByTestId("yaml-source")).toBeTruthy();
+      fireEvent.click(close);
+      await screen.findByTestId("no-model");
+    } finally { confirm.mockRestore(); }
     fireEvent.change(screen.getByTestId("new-model-name"), { target: { value: "Replacement" } });
     fireEvent.click(screen.getByTestId("create-model"));
     await waitFor(() => expect(files.has("replacement.yaml")).toBe(true));

@@ -59,10 +59,14 @@ export async function serve(options: ServerOptions = {}): Promise<ServerHandle> 
   const server = createServer(options);
   const broadcaster = attachWebSocketServer(server);
   const watcher = createWatcher(modelsRoot, (event) => broadcaster.sendAll(event));
+  // A reconnect can read immediately after the socket opens. Start serving
+  // only after the watcher's initial scan so later writes aren't missed.
+  await watcher.ready;
   return {
     server,
     close: async () => {
       watcher.close();
+      await broadcaster.close();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });

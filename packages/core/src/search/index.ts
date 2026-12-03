@@ -11,8 +11,10 @@ export {
 export {
   DEFAULT_MAX_EVALUATIONS,
   DEFAULT_RUNS,
+  MAX_SEARCH_EVALUATIONS,
   MAX_SEARCH_WORK,
   type Candidate,
+  type SearchBudgetReceipt,
   type SearchOptions,
   type SearchResult,
 } from "./types.js";

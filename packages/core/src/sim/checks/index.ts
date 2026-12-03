@@ -28,18 +28,23 @@ export {
 export { BATCH_DEFAULTS as BATCH_CHECK_DEFAULTS, type BatchCheckOptions } from "./batch.js";
 export { DEFAULTS as TRACE_CHECK_DEFAULTS, type TraceCheckOptions } from "./shared.js";
 
+function observed(findings: Finding[]): Finding[] {
+  return findings.map((finding): Finding => ({ ...finding, evidence: "dynamic" }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
 /** Run every single-trace check; findings are sorted by id. */
 export function simulationChecks(
   trace: Trace,
   model: Model,
   options: TraceCheckOptions = {},
 ): Finding[] {
-  return [
+  return observed([
     ...inflationCheck(trace, model, options),
     ...starvationCheck(trace, model, options),
     ...snowballingCheck(trace, model, options),
     ...cascadingFailureCheck(trace, model, options),
-  ].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  ]);
 }
 
 /**
@@ -51,7 +56,5 @@ export function batchChecks(
   model: Model,
   options: BatchCheckOptions = {},
 ): Finding[] {
-  return [...varianceCheck(result, options), ...streaksCheck(result, model, options)].sort(
-    (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  );
+  return observed([...varianceCheck(result, options), ...streaksCheck(result, model, options)]);
 }

@@ -4,13 +4,13 @@ import { z } from "zod";
 import {
   analyzeModel,
   buildInteractionMatrix,
-  findGhostEdges,
+  MAX_ANALYSIS_WORK,
   parseModelYaml,
   traceEffects,
   type Model,
   type Report,
 } from "@mechflow/core";
-import { argumentInteger, argumentObject } from "../argument-schema.js";
+import { argumentInteger, argumentObject, budgetInteger } from "../argument-schema.js";
 import { modelFileError, readModelFile, resolveWithin } from "../paths.js";
 
 /**
@@ -79,16 +79,20 @@ export function registerAnalysisTools(server: ToolRegistry, modelsRoot: string):
     {
       title: "Analyze model",
       description:
-        "Run the full analysis over a model and return the combined report: summary counts per check, all findings, the interaction matrix, and ghost edges. `path` is relative to the models root. `checks` optionally restricts which checks run by id.",
+        "Return the bounded combined analysis report for a model, including evidence kinds and a truncation status. `path` is relative to the models root; `checks` restricts checks by id and `maxWork` lowers the work ceiling.",
       inputSchema: argumentObject({
         path: z.string().min(1),
         checks: z.array(z.string()).optional(),
+        maxWork: budgetInteger.min(0).max(MAX_ANALYSIS_WORK).optional(),
       }),
     },
-    async ({ path: rel, checks }) => {
+    async ({ path: rel, checks, maxWork }) => {
       try {
         const { model } = loadModel(modelsRoot, rel);
-        const report: Report = analyzeModel(model, checks ? { checks } : undefined);
+        const report: Report = analyzeModel(model, {
+          ...(checks === undefined ? {} : { checks }),
+          ...(maxWork === undefined ? {} : { maxWork }),
+        });
         return jsonResult(report);
       } catch (err) {
         return handleError(err);
@@ -133,7 +137,11 @@ export function registerAnalysisTools(server: ToolRegistry, modelsRoot: string):
     async ({ path: rel }) => {
       try {
         const { model } = loadModel(modelsRoot, rel);
-        return jsonResult(findGhostEdges(model));
+        const report = analyzeModel(model, { checks: [] });
+        if (report.incomplete?.includes("ghost-edges")) {
+          return jsonResult({ code: "ANALYSIS_TRUNCATED", message: "Use analyze_model to inspect the partial report." }, true);
+        }
+        return jsonResult(report.ghostEdges);
       } catch (err) {
         return handleError(err);
       }

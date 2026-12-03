@@ -10,8 +10,8 @@ import { WebSocket, WebSocketServer } from "ws";
  * notification. Upgrades to other paths are dropped by the server.
  */
 
-/** Fans a JSON-encoded message out to every connected WebSocket client. */
-export type Broadcaster = { sendAll(message: unknown): void };
+/** Fans out notifications and owns the lifetime of the upgraded sockets. */
+export type Broadcaster = { sendAll(message: unknown): void; close(): Promise<void> };
 
 /** The pathname clients connect to for live updates. */
 export const WS_PATH = "/ws";
@@ -23,13 +23,7 @@ export const WS_PATH = "/ws";
 export function attachWebSocketServer(server: HttpServer): Broadcaster {
   const wss = new WebSocketServer({ server, path: WS_PATH });
 
-  wss.on("connection", (ws) => {
-    const drop = (): void => {
-      if (wss.clients.has(ws)) wss.clients.delete(ws);
-    };
-    ws.on("close", drop);
-    ws.on("error", drop);
-  });
+  wss.on("connection", (ws) => ws.on("error", () => ws.terminate()));
 
   return {
     sendAll(message: unknown): void {
@@ -38,5 +32,9 @@ export function attachWebSocketServer(server: HttpServer): Broadcaster {
         if (client.readyState === WebSocket.OPEN) client.send(payload);
       }
     },
+    close: () => new Promise<void>((resolve, reject) => {
+      wss.close((error) => error ? reject(error) : resolve());
+      for (const client of wss.clients) client.terminate();
+    }),
   };
 }

@@ -332,7 +332,7 @@ export interface EditorState {
    */
   scheduleAnalyze: () => void;
   /** Register the callback that receives re-analysis reports. */
-  setReportSink: (sink: (report: Report) => void) => void;
+  setReportSink: (sink: ((report: Report) => void) | undefined) => void;
 
   /** Serialize the current model and save it via the API (with If-Match). */
   save: (fetchImpl?: typeof fetch) => Promise<void>;

@@ -16,7 +16,7 @@ import {
   type RankedSet,
 } from "./dominant.js";
 import { evaluateCandidate, oriented, resolveObjective } from "./evaluate.js";
-import { checkSearchWork, evaluationBudgetError, resolveSearchBudget } from "./budget.js";
+import { Budget, checkSearchWork, evaluationBudgetError, invalidSearchOption, resolveSearchBudget, searchResult } from "./budget.js";
 import type { SearchResult } from "./types.js";
 
 export interface SystemsOptions extends Omit<
@@ -63,7 +63,9 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
   const resolved = resolveObjective(model, options.objective);
   if (!resolved.ok) return resolved;
   const objective = resolved.resolved.objective;
-  const { dominance, minMargin } = { ...SYSTEMS_DEFAULTS, ...options };
+  const { dominance = SYSTEMS_DEFAULTS.dominance, minMargin = SYSTEMS_DEFAULTS.minMargin } = options;
+  if (!Number.isFinite(dominance) || dominance <= 0 || dominance > 1) return invalidSearchOption("dominance", "dominance must be greater than 0 and at most 1");
+  if (!Number.isFinite(minMargin) || minMargin < 0) return invalidSearchOption("minMargin", "minMargin must be nonnegative and finite");
 
   const groups = new Map<string, string[]>();
   for (const node of model.nodes) {
@@ -90,7 +92,8 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
   const reserve = Math.max(0, keys.length - 1);
   const share = Math.max(1, Math.floor((total - reserve) / (keys.length + 1)));
   const sizes = Array.from(groups.values(), (group) => group.length);
-  const overallPlan = countDominantEvaluations(sizes.reduce((sum, size) => sum + size, 0), k, share);
+  const nodeCount = sizes.reduce((sum, size) => sum + size, 0);
+  const overallPlan = countDominantEvaluations(nodeCount, k, share);
   let planned = BigInt(overallPlan.evaluations);
   let groupWinners = 0;
   let sampled = !overallPlan.exhaustive;
@@ -107,20 +110,22 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
   }
   const workErrors = checkSearchWork(Number(planned), runs, steps);
   if (workErrors.length > 0) return { ok: false, errors: workErrors };
-  let used = 0;
+  const budget = new Budget(Number(planned));
   const run = (nodes?: string[]) => {
+    const plan = nodes ? countDominantEvaluations(nodes.length, k, share) : overallPlan;
+    if (!budget.fits(plan.evaluations)) return evaluationBudgetError("subsystem search exceeded its reservation");
     // Only the shared search options pass through: `minMargin` means
     // something else to the dominant-combination search.
     const result = dominantCombinations(model, {
       objective: options.objective,
       seed: options.seed,
       steps: options.steps,
-      maxEvaluations: share,
+      maxEvaluations: plan.evaluations,
       ...(options.runs !== undefined ? { runs: options.runs } : {}),
       ...(options.k !== undefined ? { k: options.k } : {}),
       ...(nodes ? { nodes } : {}),
     });
-    if (result.ok) used += result.result.evaluationsUsed;
+    if (result.ok && !budget.take(result.result.evaluationsUsed)) return evaluationBudgetError("subsystem search exceeded its reservation");
     return result;
   };
 
@@ -172,6 +177,7 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
         const pair = JSON.stringify([summary.subsystem, other.subsystem].sort());
         let score = pairScores.get(pair);
         if (score === undefined) {
+          if (!budget.take()) return evaluationBudgetError("subsystem comparisons exceeded their reservation");
           const together = evaluateCandidate(
             model,
             { strategy: focusStrategy([...summary.best.nodes, ...other.best.nodes]) },
@@ -180,7 +186,6 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
           if (!together.ok) return together;
           score = together.evaluation.score;
           pairScores.set(pair, score);
-          used++;
         }
         const extra = gainOf(score) - own;
         additions.push({ subsystem: other.subsystem, gain: extra });
@@ -213,10 +218,7 @@ export function compareSystems(model: Model, options: SystemsOptions): SystemsRe
 
   return {
     ok: true,
-    result: {
-      findings,
-      report: { objective, mode: sampled ? "sampled" : "exhaustive", overall, subsystems },
-      evaluationsUsed: used,
-    },
+    result: searchResult<SystemsReport>(resolvedBudget.budget, Number(planned), budget.used,
+      { objective, mode: sampled ? "sampled" : "exhaustive", overall, subsystems }, findings, sampled),
   };
 }

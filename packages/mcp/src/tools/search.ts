@@ -2,6 +2,8 @@ import type { ToolRegistry } from "../tool-registry.js";
 import { z } from "zod";
 import {
   MAX_BATCH_WORK,
+  MAX_RUNS,
+  MAX_SEARCH_EVALUATIONS,
   MAX_SEARCH_WORK,
   MAX_STEPS,
   boundarySweep,
@@ -9,7 +11,7 @@ import {
   dominantCombinations,
   optimizePlayer,
   possibilitySpace,
-  type Finding,
+  type SearchResult,
   type SimError,
 } from "@mechflow/core";
 import { argumentInteger, argumentObject, argumentRecord, budgetInteger } from "../argument-schema.js";
@@ -50,8 +52,8 @@ const common = {
   objective,
   seed: budgetInteger,
   steps: budgetInteger.positive().max(MAX_STEPS),
-  runs: budgetInteger.positive().max(1000).optional(),
-  maxEvaluations: budgetInteger.positive().max(100_000).optional(),
+  runs: budgetInteger.positive().max(MAX_RUNS).optional(),
+  maxEvaluations: budgetInteger.positive().max(MAX_SEARCH_EVALUATIONS).optional(),
   detail: z.enum(["summary", "full"]).optional(),
 };
 
@@ -61,11 +63,12 @@ const COMMON_DOC =
   "reproducible; `steps` is the length of each run and `runs` the Monte Carlo runs per evaluation " +
   `(default 20). \`maxEvaluations\` caps evaluations (default 500); the result reports \`evaluationsUsed\`. ` +
   `Requested simulation work is capped at ${MAX_BATCH_WORK} steps per batch and ${MAX_SEARCH_WORK} per search. ` +
+  "`budget` reports batch-equivalent and step reservations; `truncated` identifies budget-limited coverage. " +
   'Problems come back as `findings` (the shared Finding shape). `detail: "full"` returns the whole ' +
   "report instead of the summary.";
 
 type Outcome<R> =
-  | { ok: true; result: { findings: Finding[]; report: R; evaluationsUsed: number } }
+  | { ok: true; result: SearchResult<R> }
   | { ok: false; errors: SimError[] };
 
 /** Run `analysis` on the model at `rel` and shape the tool result. */
@@ -85,19 +88,14 @@ function respond<R>(
         ? jsonResult({ code, errors: outcome.errors }, true)
         : jsonResult({ path: rel, errors: outcome.errors }, true);
     }
-    const { findings, report, evaluationsUsed } = outcome.result;
-    return jsonResult({
-      path: rel,
-      findings,
-      report: detail === "full" ? report : summarize(report),
-      evaluationsUsed,
-    });
+    const { report, ...receipt } = outcome.result;
+    return jsonResult({ path: rel, ...receipt, report: detail === "full" ? report : summarize(report) });
   } catch (err) {
     return handleError(err);
   }
 }
 
-const round = (n: number): number => Math.round(n * 100) / 100;
+const round = (n: number): number => Number.isFinite(n * 100) ? Math.round(n * 100) / 100 : n;
 
 /** Register the five search tools on `server`, bound to `modelsRoot`. */
 export function registerSearchTools(server: ToolRegistry, modelsRoot: string): void {
@@ -244,7 +242,7 @@ export function registerSearchTools(server: ToolRegistry, modelsRoot: string): v
         ...common,
         k: budgetInteger.positive().optional(),
         viable: z.number().min(0).optional(),
-        minViable: argumentInteger.positive().optional(),
+        minViable: budgetInteger.positive().optional(),
         minViableShare: z.number().min(0).max(1).optional(),
         top: budgetInteger.positive().optional(),
         fields: z

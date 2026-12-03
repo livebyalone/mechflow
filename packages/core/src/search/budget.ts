@@ -1,11 +1,14 @@
+import type { Finding } from "../analysis/types.js";
 import { checkBatchWork, MAX_RUNS } from "../sim/montecarlo.js";
 import { MAX_STEPS } from "../sim/run.js";
 import type { SimError } from "../sim/types.js";
 import {
   DEFAULT_MAX_EVALUATIONS,
   DEFAULT_RUNS,
+  MAX_SEARCH_EVALUATIONS,
   MAX_SEARCH_WORK,
   type SearchOptions,
+  type SearchResult,
 } from "./types.js";
 
 /**
@@ -27,7 +30,7 @@ export class Budget {
 
   /** Whether `count` more evaluations fit. */
   fits(count: number): boolean {
-    return this.spent + count <= this.max;
+    return Number.isSafeInteger(count) && count >= 0 && count <= this.remaining;
   }
 
   /** Spend `count` evaluations; false (and nothing spent) if they do not fit. */
@@ -60,8 +63,8 @@ export function resolveSearchBudget(
   if (!(Number.isSafeInteger(runs) && runs >= 1 && runs <= MAX_RUNS)) {
     errors.push({ path: "options.runs", message: `runs must be a whole number from 1 to ${MAX_RUNS}` });
   }
-  if (!(Number.isSafeInteger(maxEvaluations) && maxEvaluations >= 1)) {
-    errors.push({ path: "options.maxEvaluations", message: "maxEvaluations must be a whole number of at least 1" });
+  if (!(Number.isSafeInteger(maxEvaluations) && maxEvaluations >= 1 && maxEvaluations <= MAX_SEARCH_EVALUATIONS)) {
+    errors.push({ path: "options.maxEvaluations", message: `maxEvaluations must be a whole number from 1 to ${MAX_SEARCH_EVALUATIONS}` });
   }
   if (errors.length > 0) return { ok: false, errors };
   return { ok: true, budget: { seed: options.seed, steps: options.steps, runs, maxEvaluations } };
@@ -90,6 +93,29 @@ export function checkSearchWork(evaluations: number, runs: number, steps: number
     return [{ path: "options", code: "SEARCH_WORK_EXCEEDED", message: "search exceeds the total simulation-work budget" }];
   }
   return [];
+}
+
+export function invalidSearchOption(key: string, message: string): { ok: false; errors: SimError[] } {
+  return { ok: false, errors: [{ path: `options.${key}`, message }] };
+}
+
+/** Attach a receipt for an already validated reservation. */
+export function searchResult<Report>(
+  options: ResolvedSearchBudget, reserved: number, used: number,
+  report: Report, findings: Finding[], truncated = false,
+): SearchResult<Report> {
+  return {
+    findings: findings.map((finding) => ({ ...finding, evidence: "dynamic" })),
+    report,
+    evaluationsUsed: used,
+    budget: {
+      unit: "batch-equivalent",
+      evaluationLimit: options.maxEvaluations,
+      evaluationsReserved: reserved,
+      simulationStepsReserved: reserved * options.runs * options.steps,
+    },
+    truncated,
+  };
 }
 
 export function evaluationBudgetError(message: string): { ok: false; errors: SimError[] } {

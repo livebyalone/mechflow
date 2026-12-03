@@ -369,7 +369,9 @@ describe("concurrent writers", () => {
         const put = captureJson();
         handlePutModel(modelsRoot, "race.yaml", counterModel(web + 1, mcp), put.res, hash);
         if (put.status() === 200) webSaved++;
-        else expect(put.status()).toBe(409);
+        else expect({ status: put.status(), response: put.json() }).toMatchObject({
+          status: 409, response: { code: "VERSION_CONFLICT" },
+        });
       }
     } finally {
       other.stdin.end();

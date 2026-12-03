@@ -86,6 +86,13 @@ export function oriented(score: number, objective: Objective): number {
   return objective.sense === "max" ? score : -score;
 }
 
+export function scoreOverflow(): { ok: false; errors: SimError[] } {
+  return { ok: false, errors: [{
+    path: "options.objective.expr", code: "SEARCH_SCORE_OVERFLOW",
+    message: "aggregate objective score is outside the finite number range",
+  }] };
+}
+
 /** Score `candidate` on `model` over a Monte Carlo batch. */
 export function evaluateCandidate(
   model: Model,
@@ -118,6 +125,7 @@ export function evaluateCandidate(
     perRun.push(measure.score);
   }
   const { mean, p5, p50, p95 } = spread(perRun);
+  if (![mean, p5, p50, p95].every(Number.isFinite)) return scoreOverflow();
   return { ok: true, evaluation: { score: mean, p5, p50, p95, perRun, batch: batch.result } };
 }
 

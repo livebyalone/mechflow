@@ -24,6 +24,7 @@ export const undeclaredPropertiesCheck: Check = {
           findings.push({
             id: `undeclared-properties:${node.id}:${relation}:${property}`,
             check: "undeclared-properties",
+            evidence: "deterministic",
             severity: "warning",
             title: `"${node.name}" ${relation} undeclared property "${property}"`,
             detail: `"${property}" is not in the model's properties list, so ghost-edge, coupling and ` +
