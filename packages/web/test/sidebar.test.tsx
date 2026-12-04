@@ -194,15 +194,32 @@ describe("model sidebar", () => {
     fireEvent.click(await screen.findByLabelText("existing.yaml"));
     await screen.findByTestId("open-model");
     fireEvent.click(screen.getByTestId("yaml-tab"));
-    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: "not: a model" } });
-    fireEvent.click(screen.getByTestId("save-yaml"));
-    await screen.findByTestId("yaml-errors");
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: serializeModelYaml({
+      ...initial, nodes: [{ id: "p", kind: "pool", name: "Pool", start: 0.5 }],
+    }) } });
+    expect(screen.getByTestId("file-status").textContent).toBe("File loaded");
+    expect((await screen.findByTestId("yaml-errors")).textContent).toContain("nodes.0.start");
+    expect(screen.getByTestId("schema-status").textContent).toBe("Draft schema invalid");
+    expect((screen.getByTestId("save-yaml") as HTMLButtonElement).disabled).toBe(true);
     expect(files.get("existing.yaml")).toBe(before);
     fireEvent.change(screen.getByTestId("yaml-source"),
       { target: { value: serializeModelYaml({ ...initial, name: "Edited" }) } });
     fireEvent.click(screen.getByTestId("save-yaml"));
     await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("Edited"));
     expect(screen.getByTestId("graph-empty")).toBeTruthy();
+  });
+
+  it("distinguishes a schema-valid graph from an economy that cannot initialize", async () => {
+    const yaml = serializeModelYaml({
+      ...initial, nodes: [{ id: "r", kind: "register", name: "Register", formula: "dice(1,0)" }],
+    });
+    files.set("existing.yaml", yaml);
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    expect((await screen.findByTestId("schema-status")).textContent).toBe("Model schema valid");
+    expect(screen.getByTestId("simulation-status").textContent).toBe("Default simulation cannot initialize");
+    expect(screen.getByTestId("simulation-diagnostics").textContent).toContain("nodes.0.formula");
+    expect(files.get("existing.yaml")).toBe(yaml);
   });
 
   it("keeps YAML edits made during save and can save the new draft again", async () => {
@@ -431,6 +448,7 @@ describe("model sidebar", () => {
     expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
     fireEvent.click(screen.getByTestId("save-yaml"));
     await screen.findByTestId("yaml-conflict");
+    expect(screen.getByTestId("schema-status").textContent).toBe("Draft schema valid");
     expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
     expect(files.get("existing.yaml")).toContain("Remote change");
     expect(screen.queryByRole("button", { name: "Overwrite" })).toBeNull();

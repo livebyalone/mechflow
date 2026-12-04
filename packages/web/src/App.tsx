@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { useAppStore, type LoadedModel } from "./state/store.js";
 import { useEditorStore } from "./state/editor.js";
 import {
@@ -16,7 +16,8 @@ import { ChartPanel } from "./panels/ChartPanel.js";
 import { SearchPanel } from "./panels/SearchPanel.js";
 import { useSearchFindings } from "./state/search.js";
 import { useSimulationFindings } from "./state/run.js";
-import { parseModelYaml, serializeModelYaml, type Model, type Report, type ReportSummary } from "@mechflow/core";
+import { createRun, parseModelYaml, serializeModelYaml, validateModel, type Model, type Report, type ReportSummary } from "@mechflow/core";
+import { ECONOMY_KINDS } from "./layout/layered.js";
 import { subscribeModelWatch } from "./api/watch.js";
 import { useTheme } from "./theme.js";
 
@@ -529,6 +530,23 @@ interface YamlRequest {
   revision: number;
 }
 
+function diagnosticText(error: { path: string; message: string; line?: number }): string {
+  const location = error.path || (error.line === undefined ? "YAML" : `YAML line ${error.line}`);
+  return `${location}: ${error.message}`;
+}
+
+function checkSnapshot(source: Model | string) {
+  const parsed = typeof source === "string" ? parseModelYaml(source) : validateModel(source);
+  if (!parsed.ok) return { schema: "invalid", errors: parsed.errors.map(diagnosticText) } as const;
+  if (!parsed.model.nodes.some((node) => ECONOMY_KINDS.has(node.kind))) {
+    return { schema: "valid", simulation: "not-applicable" } as const;
+  }
+  // This is a default initialization check, not a run or a guarantee for other options.
+  const initialized = createRun(parsed.model, { seed: 0 });
+  return initialized.ok ? { schema: "valid", simulation: "ready" } as const
+    : { schema: "valid", simulation: "blocked", errors: initialized.errors.map(diagnosticText) } as const;
+}
+
 function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirtyChange }: OpenModelProps): JSX.Element {
   const [tab, setTab] = useState<"graph" | "yaml">("graph");
   const [yamlDraft, setYamlDraft] = useState(loaded.yaml ?? "");
@@ -602,6 +620,15 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
   const readOnly = loaded.model === null;
   const showingGraph = !readOnly && editedModel && editorPath === path;
   const model = showingGraph ? editedModel : loaded.model;
+  const snapshot = tab === "yaml" && (!readOnly || yamlDirty) ? yamlDraft : model;
+  const deferredSnapshot = useDeferredValue(snapshot);
+  const checked = useMemo(() => deferredSnapshot === null ? null : checkSnapshot(deferredSnapshot), [deferredSnapshot]);
+  // Do not show the previous draft's diagnosis while a new check is pending.
+  const pending = snapshot !== deferredSnapshot;
+  const diagnostics = pending ? null : checked;
+  const unsaved = tab === "yaml" ? yamlDirty : !!showingGraph && editorDirty;
+  const schemaErrors = diagnostics?.schema === "invalid" ? diagnostics.errors : [];
+  const simErrors = diagnostics?.schema === "valid" && diagnostics.simulation === "blocked" ? diagnostics.errors : [];
   const report = showingGraph && (editorDirty || editorHash !== loaded.hash)
     ? (draftReport?.model === model ? draftReport.report : null) : diskReport;
   const showYaml = (): void => {
@@ -626,10 +653,7 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
     if (fileMissing || yamlRequest.current) return;
     const snapshot = yamlDraft;
     const parsed = parseModelYaml(snapshot);
-    if (!parsed.ok) {
-      setYamlErrors(parsed.errors.map((error) => `${error.path}: ${error.message}`));
-      return;
-    }
+    if (!parsed.ok) return; // Recheck the current text even if the live check is deferred.
     const { session, model: graphAtSubmit } = useEditorStore.getState();
     const request = beginYamlRequest();
     setYamlErrors([]);
@@ -813,7 +837,7 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
       <ul data-testid="validation-error-list" style={{ margin: "4px 0 0", paddingLeft: 20 }}>
         {validationErrors.map((err, i) => (
           <li key={i} data-testid="validation-error">
-            {typeof err === "string" ? err : `${err.path || "YAML"}: ${err.message}`}
+            {typeof err === "string" ? err : diagnosticText(err)}
           </li>
         ))}
       </ul>
@@ -856,10 +880,26 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
             onClick={showYaml}>YAML</button>
         </nav>
         <div className="topbar-spacer" />
-        {validationErrors.length === 0 &&
-          <span data-testid="no-validation-errors" className="badge badge-ok">✓ Valid</span>}
         {report && <ReportSummary summary={report.summary} onShow={showFindings} />}
       </header>
+      <div className="model-status" role="status" aria-label="Model state">
+        <span data-testid="file-status" className="badge">{fileMissing ? "File missing (local snapshot)" : "File loaded"}</span>
+        <span data-testid="schema-status" className={`badge${diagnostics?.schema === "valid" ? " badge-ok" : ""}`}>
+          {pending ? "Checking schema…" : `${unsaved ? "Draft" : "Model"} schema ${diagnostics?.schema ?? "invalid"}`}
+        </span>
+        <span data-testid="simulation-status" className="badge">
+          {pending || diagnostics?.schema !== "valid" ? "Default simulation not checked"
+            : diagnostics.simulation === "ready" ? "Default simulation can initialize"
+            : diagnostics.simulation === "blocked" ? "Default simulation cannot initialize"
+            : "No economy simulation"}
+        </span>
+      </div>
+      {simErrors.length > 0 && <ul data-testid="simulation-diagnostics" className="model-diagnostics alert">
+        {simErrors.map((error, index) => <li key={index}>{error}</li>)}
+      </ul>}
+      {tab === "graph" && schemaErrors.length > 0 && <ul data-testid="graph-diagnostics" className="model-diagnostics alert">
+        {schemaErrors.map((error, index) => <li key={index}>{error}</li>)}
+      </ul>}
       {report?.truncated && <p data-testid="analysis-truncated" className="alert">
         Partial analysis. Some checks or results were cut short: {report.incomplete?.join(", ") || "analysis limits"}.
       </p>}
@@ -883,12 +923,12 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
             Save refused. Copy any edits you need before reloading; Reload discards the local draft.
             <button type="button" onClick={() => void reloadYaml()} disabled={yamlSaving}>Reload</button>
           </div>}
-          {!readOnly && yamlErrors.length > 0 && <ul role="alert" data-testid="yaml-errors" className="alert" style={{ margin: 0, paddingLeft: 28, display: "block" }}>
-            {yamlErrors.map((error, index) => <li key={index}>{error}</li>)}
+          {(schemaErrors.length > 0 || yamlErrors.length > 0) && <ul role="alert" data-testid="yaml-errors" className="model-diagnostics alert">
+            {[...schemaErrors, ...yamlErrors].map((error, index) => <li key={index}>{error}</li>)}
           </ul>}
           {!readOnly && <div className="yaml-actions">
             <button type="button" data-testid="save-yaml" className="btn-primary" onClick={() => void saveYaml()}
-              disabled={yamlSaving || fileMissing}>Save YAML</button>
+              disabled={yamlSaving || fileMissing || diagnostics?.schema === "invalid"}>Save YAML</button>
           </div>}
         </section>
       ) : (
