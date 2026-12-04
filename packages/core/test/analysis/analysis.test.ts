@@ -131,6 +131,27 @@ it("marks findings from a finite trace as dynamic evidence", () => {
 });
 
 describe("bounded reports", () => {
+  it("completes feedback analysis of a branching DAG within a small work budget", () => {
+    const model = loadExample("dag");
+    model.nodes = Array.from({ length: 32 }, (_, i) => ({
+      id: `p${i}`,
+      name: `P${i}`,
+      kind: "pool",
+      start: 0,
+    }));
+    model.edges = model.nodes.flatMap(({ id: from }, i) =>
+      model.nodes.slice(i + 1, i + 3).map(({ id: to }) => ({
+        id: `${from}_${to}`,
+        kind: "flow" as const,
+        from,
+        to,
+        rate: "1",
+      })),
+    );
+    const report = analyzeModel(model, { checks: ["feedback-loops"], maxWork: 5_000 });
+    expect(report).toMatchObject({ truncated: false, incomplete: [], findings: [] });
+  });
+
   it("reports when some structurally valid cycles were not enumerated", () => {
     const model = loadExample("dag");
     model.nodes = Array.from({ length: 6 }, (_, i) => ({ id: `p${i}`, name: `P${i}`, kind: "pool", start: 0 }));
