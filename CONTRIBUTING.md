@@ -27,7 +27,7 @@ pnpm -r typecheck
 pnpm -r lint
 pnpm -r --workspace-concurrency=1 run test --minWorkers=1 --maxWorkers=2
 node Tools/ci-mcp-smoke.mjs
-pnpm exec vitest run Tools/test/preview-model.test.mjs --minWorkers=1 --maxWorkers=2
+pnpm exec vitest run Tools/test/ --minWorkers=1 --maxWorkers=2
 ```
 
 The full suite includes the B13/B18/B19 simulation cases, C01–C04 analysis and

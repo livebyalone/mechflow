@@ -121,6 +121,12 @@ claude mcp add mechflow -- node /path/to/mechflow/packages/mcp/dist/bin.js --mod
 
 [docs/mcp.md](docs/mcp.md) covers other clients, every tool, and a worked
 example of an agent building a mechanic map and resolving its ghost edges.
+For read-only JSON/CSV and fixed-seed replay, see [experiment receipts](docs/run-experiments.md).
+
+The Web app's language selector switches the core canvas, run controls, and
+model-state labels between English and simplified Chinese. It does not change
+YAML, model IDs, or simulation state; authored text and detailed engine
+messages remain as entered or emitted.
 
 ## Packages
 

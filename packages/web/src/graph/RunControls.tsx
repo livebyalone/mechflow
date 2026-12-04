@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Model } from "@mechflow/core";
 import { MAX_BATCH, strategyLabel, useRunStore } from "../state/run.js";
+import { useUiText } from "../i18n.js";
 
 /** Milliseconds between steps while playing. */
 export const PLAY_INTERVAL_MS = 400;
@@ -11,6 +12,7 @@ export const PLAY_INTERVAL_MS = 400;
  * `createRun` from @mechflow/core; editing the model resets it.
  */
 export function RunControls({ model }: { model: Model }): JSX.Element {
+  const text = useUiText();
   const { seed, record, end, error, playing, run, strategy, parameters, overrides } = useRunStore();
   const { setSeed, step, fire, setPlaying, reset, sync, loadStrategy, setParameter, clearOverrides } =
     useRunStore.getState();
@@ -42,7 +44,7 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
   // Extra rows (fire buttons, parameters, overrides, strategy, how the run
   // ended) stack above the bar; the bar itself is one row.
   return (
-    <div data-testid="run-controls" style={panel} role="group" aria-label="Simulation run">
+    <div data-testid="run-controls" style={panel} role="group" aria-label={text.runGroup}>
       <div className="run-extras" style={extras}>
       {interactive.length > 0 && (
         <div style={{ ...row, flexWrap: "wrap" }}>
@@ -54,9 +56,9 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
               disabled={over}
               onClick={() => fire(model, id)}
               style={button}
-              title="Fire this interactive node in the next step"
+              title={text.fireHint}
             >
-              Fire {model.nodes.find((n) => n.id === id)?.name ?? id}
+              {text.fire(model.nodes.find((n) => n.id === id)?.name ?? id)}
             </button>
           ))}
         </div>
@@ -69,8 +71,8 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
           onClick={() => setShowParameters(!showParameters)}
           style={foldButton}
         >
-          {showParameters ? "▾" : "▸"} Parameters ({modelParameters.length})
-          {changed > 0 && <span style={muted}>· {changed} changed</span>}
+          {showParameters ? "▾" : "▸"} {text.parameters} ({modelParameters.length})
+          {changed > 0 && <span style={muted}>· {text.changed(changed)}</span>}
         </button>
       )}
       {showParameters && modelParameters.length > 0 && (
@@ -105,7 +107,7 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
       {Object.keys(overrides).length > 0 && (
         <div style={{ ...row, flexWrap: "wrap" }}>
           <span data-testid="run-overrides" style={{ ...muted, whiteSpace: "normal" }}>
-            Overrides:{" "}
+            {text.overrides}:{" "}
             {Object.entries(overrides)
               .map(([path, value]) => `${path} = ${value}`)
               .join(", ")}
@@ -116,14 +118,14 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
             onClick={clearOverrides}
             style={button}
           >
-            Clear overrides
+            {text.clearOverrides}
           </button>
         </div>
       )}
       {strategy !== null && (
         <div style={row}>
           <span data-testid="run-strategy" style={muted}>
-            Playing strategy {strategyLabel(strategy)}
+            {text.strategy} {strategyLabel(strategy)}
           </span>
           <button
             type="button"
@@ -131,7 +133,7 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
             onClick={() => loadStrategy(null)}
             style={button}
           >
-            Play by hand
+            {text.playByHand}
           </button>
         </div>
       )}
@@ -139,10 +141,10 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
         <span data-testid="run-end" role={end.reason === "error" ? "alert" : undefined}
           style={end.reason === "error" ? errorText : muted}>
           {end.reason === "endCondition"
-            ? `Ended at step ${end.step}: ${end.conditions.join(", ")}`
+            ? `${text.ended(end.step)}: ${end.conditions.join(", ")}`
             : end.reason === "error"
-              ? `Failed at step ${end.step} (seed ${seed}): ${end.path ? `${end.path}: ` : ""}${end.message}`
-              : `Finished at step ${end.step}`}
+              ? `${text.failed(end.step, seed)}: ${end.path ? `${end.path}: ` : ""}${end.message}`
+              : text.finished(end.step)}
         </span>
       )}
       {error && (
@@ -158,9 +160,9 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
           disabled={over}
           onClick={() => step(model)}
           style={button}
-          title="Advance one step"
+          title={text.advance}
         >
-          <span aria-hidden>⏭</span> Step
+          <span aria-hidden>⏭</span> {text.step}
         </button>
         <button
           type="button"
@@ -170,22 +172,22 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
           onClick={() => setPlaying(!playing)}
           style={playing ? activeButton : primaryButton}
         >
-          <span aria-hidden>{playing ? "⏸" : "▶"}</span> {playing ? "Pause" : "Play"}
+          <span aria-hidden>{playing ? "⏸" : "▶"}</span> {playing ? text.pause : text.play}
         </button>
-        <label style={row} title="Time between steps while playing">
+        <label style={row} title={text.speed}>
           <select
-            data-testid="run-speed"
+            data-testid="run-speed" aria-label={text.speed}
             value={interval}
             onChange={(e) => setInterval_(Number(e.target.value))}
             style={{ ...input, height: "28px" }}
           >
-            <option value={1000}>Slow</option>
-            <option value={PLAY_INTERVAL_MS}>Normal</option>
-            <option value={150}>Fast</option>
+            <option value={1000}>{text.slow}</option>
+            <option value={PLAY_INTERVAL_MS}>{text.normal}</option>
+            <option value={150}>{text.fast}</option>
           </select>
         </label>
-        <button type="button" data-testid="run-reset" onClick={reset} style={button} title="Back to step 0">
-          <span aria-hidden>↺</span> Reset
+        <button type="button" data-testid="run-reset" onClick={reset} style={button} title={text.resetStep}>
+          <span aria-hidden>↺</span> {text.reset}
         </button>
         <span style={divider} />
         <button
@@ -194,13 +196,13 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
           disabled={over}
           onClick={() => step(model, batch)}
           style={button}
-          title="Run this many steps at once"
+          title={text.stepBatch}
         >
-          Run
+          {text.run}
         </button>
         <input
           type="number"
-          aria-label="Steps to run"
+          aria-label={text.count}
           data-testid="run-batch-size"
           min={1}
           max={MAX_BATCH}
@@ -213,10 +215,10 @@ export function RunControls({ model }: { model: Model }): JSX.Element {
         />
         <span style={divider} />
         <span data-testid="run-step" style={stepLabel}>
-          {run ? `Step ${stepNumber}` : "Not started"}
+          {run ? text.stepAt(stepNumber) : text.notStarted}
         </span>
-        <label style={row} title="Random seed for this run">
-          <span style={muted}>Seed</span>
+        <label style={row} title={text.seedHint}>
+          <span style={muted}>{text.seed}</span>
           <input
             type="number"
             data-testid="run-seed"

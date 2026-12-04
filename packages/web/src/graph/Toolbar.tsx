@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useUiText } from "../i18n.js";
 /**
  * Graph toolbar, behind the View button: the ghost-edge score threshold
  * slider, the property-layer toggle, and resource chain colours (chains.ts),
@@ -21,6 +22,7 @@ export function Toolbar({
   onPropertyLayerChange: (on: boolean) => void;
   onChainColoursChange?: (on: boolean) => void;
 }): JSX.Element {
+  const text = useUiText();
   const [open, setOpen] = useState(false);
   return (
     <div style={{ position: "relative" }}>
@@ -30,14 +32,14 @@ export function Toolbar({
       aria-expanded={open}
       onClick={() => setOpen(!open)}
       style={{ boxShadow: "var(--shadow)", ...(open ? activeButton : {}) }}
-      title="Ghost edges and the property layer"
+      title={text.graphViewHint}
     >
-      View ▾
+      {text.view} ▾
     </button>
-    <div data-testid="graph-toolbar" style={open ? bar : { display: "none" }} role="toolbar" aria-label="Graph options" hidden={!open}>
+    <div data-testid="graph-toolbar" style={open ? bar : { display: "none" }} role="toolbar" aria-label={text.graphOptions} hidden={!open}>
       <label
         style={row}
-        title="Ghost edges are dashed hints between mechanics or entities that share properties but have no interaction edge. Higher scores mean more shared properties; only hints scoring at least the slider's value show."
+        title={text.ghostThreshold}
       >
         <input
           type="range"
@@ -51,7 +53,7 @@ export function Toolbar({
         />
         {/* Fixed width, so the popover does not resize under the slider as it moves. */}
         <span data-testid="ghost-threshold-value" style={{ ...muted, minWidth: "105px", fontVariantNumeric: "tabular-nums" }}>
-          Ghost edges ≥ {ghostThreshold.toFixed(1)}
+          {text.ghostEdges} ≥ {ghostThreshold.toFixed(1)}
         </span>
       </label>
       <button
@@ -61,7 +63,7 @@ export function Toolbar({
         onClick={() => onPropertyLayerChange(!showPropertyLayer)}
         style={showPropertyLayer ? activeButton : button}
       >
-        Property layer {showPropertyLayer ? "on" : "off"}
+        {text.propertyLayer} {showPropertyLayer ? text.on : text.off}
       </button>
       {onChainColoursChange && (
         <button
@@ -70,9 +72,9 @@ export function Toolbar({
           aria-pressed={chainColours}
           onClick={() => onChainColoursChange(!chainColours)}
           style={chainColours ? activeButton : button}
-          title="Colour each resource chain; off shows subsystem colours"
+          title={text.chainHint}
         >
-          Chain colours {chainColours ? "on" : "off"}
+          {text.chainColours} {chainColours ? text.on : text.off}
         </button>
       )}
     </div>

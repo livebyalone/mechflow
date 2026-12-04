@@ -76,8 +76,11 @@ export function nextWave(model: Model, previous: Wave): Wave {
 }
 
 /** A line saying what a wave fired, by name. */
-export function describeWave(model: Model, current: Wave): string {
-  if (current.fired.length === 0) return `Step ${current.step}: settled`;
+export function describeWave(
+  model: Model, current: Wave,
+  text: { stepAt: (step: number) => string; settled: string } = { stepAt: (step) => `Step ${step}`, settled: "settled" },
+): string {
   const name = (id: string): string => model.nodes.find((n) => n.id === id)?.name ?? id;
-  return `Step ${current.step}: ${current.fired.map(name).join(", ")}`;
+  const detail = current.fired.length === 0 ? text.settled : current.fired.map(name).join(", ");
+  return `${text.stepAt(current.step)}: ${detail}`;
 }

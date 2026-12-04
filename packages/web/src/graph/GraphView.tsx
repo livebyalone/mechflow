@@ -59,6 +59,7 @@ import { GhostEdge } from "./edges/GhostEdge.js";
 import { PropertyLink } from "./edges/PropertyLink.js";
 import { PropertyNode } from "./nodes/PropertyNode.js";
 import { Toolbar } from "./Toolbar.js";
+import { useUiText } from "../i18n.js";
 
 type FlowStoreLike = ReturnType<typeof useStoreApi>;
 
@@ -113,6 +114,7 @@ export function GraphView({
   highlightedEdgeIds?: Set<string>;
   onSelectionChange?: (selection: { nodeId?: string; edgeId?: string }) => void;
 }): JSX.Element {
+  const text = useUiText();
   const wellFormed =
     !!model && Array.isArray(model.nodes) && Array.isArray(model.edges);
   const openPath = useEditorStore((s) => s.path);
@@ -433,7 +435,7 @@ export function GraphView({
   }, []);
 
   if (!model || !wellFormed) {
-    return <div data-testid="graph-empty" style={empty}>No graph to display.</div>;
+    return <div data-testid="graph-empty" style={empty}>{text.graphEmpty}</div>;
   }
   return (
     <div data-testid="graph-container" style={container}>
@@ -539,7 +541,7 @@ export function GraphView({
       </ReactFlow>
       {nodes.length === 0 && (
         <div data-testid="graph-empty" style={emptyHint}>
-          Drag a node from the palette onto the canvas.
+          {text.dragNode}
         </div>
       )}
       {pending && (
@@ -621,6 +623,7 @@ const EMPTY_EDGE_IDS = new Set<string>();
  * the parent callback. Positions stay in canvas state until a node is moved.
  */
 function RelayoutButton({ onRelayout }: { onRelayout: () => void }): JSX.Element {
+  const text = useUiText();
   return (
     <button
       type="button"
@@ -628,7 +631,7 @@ function RelayoutButton({ onRelayout }: { onRelayout: () => void }): JSX.Element
       onClick={onRelayout}
       style={button}
     >
-      Re-layout
+      {text.relayout}
     </button>
   );
 }
