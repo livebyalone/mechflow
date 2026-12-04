@@ -36,5 +36,5 @@ jobs:
         run: pnpm -r --workspace-concurrency=1 run test --minWorkers=1 --maxWorkers=2
       - name: Built MCP CLI smoke
         run: node Tools/ci-mcp-smoke.mjs
-      - name: Built model preview contract
-        run: pnpm exec vitest run Tools/test/preview-model.test.mjs --minWorkers=1 --maxWorkers=2
+      - name: Built preview and experiment CLI contracts
+        run: pnpm exec vitest run Tools/test/preview-model.test.mjs Tools/test/run-experiment.test.mjs --minWorkers=1 --maxWorkers=2
