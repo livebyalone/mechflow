@@ -20,8 +20,13 @@ when changing HTTP, MCP, or editor writes. Create only at a vacant name;
 update only against the version the caller reviewed. On conflict, re-read
 and review; do not auto-replay edits or attach a newer hash to a stale draft.
 
+**Experiment handoff:** Use the [project handoff](docs/agent-run-handoff.md)
+when passing a run to a reviewer or proposing a model edit. Keep the read-only
+receipt and the owner's write approval separate.
+
 **Model I/O:** Use `@mechflow/files` for path checks and model publication.
-Read with `readModelText` / `isModelFileSync` to tolerate a brief swap window.
+Read with `readModelText` / `isModelFileSync` to tolerate a brief swap window;
+for explicitly no-write previews, do not run stale-swap recovery.
 Use `asidePath`, not `tempPath`, when staging committed bytes so stale-swap
 recovery can restore them.
 
