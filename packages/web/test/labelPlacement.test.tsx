@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { render } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
 import { useLayoutEffect } from "react";
-import { getSmoothStepPath, Position, ReactFlowProvider, useStoreApi, type EdgeProps } from "reactflow";
+import {
+  getSmoothStepPath,
+  Position,
+  ReactFlowProvider,
+  useStoreApi,
+  type EdgeProps,
+  type Node,
+} from "reactflow";
 import { FlowEdge } from "../src/graph/edges/FlowEdge.js";
+import { useFloatingPath } from "../src/graph/edges/useFloatingPath.js";
 import type { FlowEdgeData } from "../src/graph/toFlow.js";
 import { CARD_SIZE } from "../src/layout/forceLayout.js";
 import { pathPoints, placeLabel, pointAlong } from "../src/graph/edges/labelPlacement.js";
@@ -98,5 +106,55 @@ describe("label placement", () => {
     const clear =
       x + width / 2 <= b.x || x - width / 2 >= b.x + b.width || y + 9 <= b.y || y - 9 >= b.y + b.height;
     expect(clear).toBe(true);
+  });
+});
+
+describe("floating edge geometry", () => {
+  const nodes = [
+    { id: "a", type: "source", position: { x: 0, y: 0 }, data: {} },
+    { id: "b", type: "pool", position: { x: 252, y: 180 }, data: { runAmount: 0 } },
+    { id: "c", type: "drain", position: { x: 600, y: 0 }, data: {} },
+  ];
+
+  function renderPaths() {
+    const a = { x: 0, y: 0 };
+    const c = { x: 600, y: 0 };
+    const { result } = renderHook(
+      () => ({
+        store: useStoreApi(),
+        forward: useFloatingPath("a", "c", a, c),
+        backward: useFloatingPath("c", "a", c, a),
+      }),
+      { wrapper: ReactFlowProvider },
+    );
+    const setNodes = (next: Node[]) => act(() => result.current.store.getState().setNodes(next));
+    setNodes(nodes);
+    return { result, setNodes };
+  }
+
+  it("reuses the path and the canvas's shared obstacle boxes when only node data changes", () => {
+    const { result, setNodes } = renderPaths();
+    const { path, cards } = result.current.forward;
+    setNodes(nodes.map((node) => ({ ...node, data: { runAmount: 4 } })));
+    expect(result.current.forward.path).toBe(path);
+    expect(result.current.forward.cards).toBe(cards);
+    expect(result.current.backward.cards).toBe(cards);
+  });
+
+  it("refreshes the path for an obstacle move and the boxes for a node resize", () => {
+    const { result, setNodes } = renderPaths();
+    const clear = result.current.forward.path.d;
+    const moved = nodes.map((node) =>
+      node.id === "b" ? { ...node, position: { x: 252, y: -48 } } : node,
+    );
+    setNodes(moved);
+    expect(result.current.forward.path.d).not.toBe(clear);
+    setNodes(moved.map((node) => (node.id === "b" ? { ...node, width: 140, height: 100 } : node)));
+    expect(result.current.forward.cards.find((node) => node.id === "b")).toMatchObject({
+      x: 252,
+      y: -48,
+      width: 140,
+      height: 100,
+    });
   });
 });
