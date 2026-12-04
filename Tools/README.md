@@ -12,3 +12,6 @@ existing workspace packages; no separate install or running server is needed.
 | `pnpm exec vitest run Tools/test/run-experiment.test.mjs` | Verify replay, receipts, CSV, budget refusals and error outcomes through the built CLI. |
 | `node Tools/boundary-pilot.mjs --engine-commit <full SHA>` | Run the [read-only parameter pilot](../docs/boundary-pilot.md) on one public fixture. Compare endpoint and interior settings, then recheck the two selected settings in a held-out scenario. |
 | `pnpm exec vitest run Tools/test/boundary-pilot.test.mjs` | Check the pilot against a hand-calculated stock balance, its fixed budget and byte-exact replay. |
+| `node Tools/export-unity-parameters.mjs --recruits-per-round 4 --training-rounds-per-tick 4 < receipt.json` | Produce the proposed [offline parameter DTO](../docs/unity-parameters.md) from a completed T22 Boundary receipt and two explicit counts. |
+| `dotnet UnityParameterCheck.dll < parameters.json` | Optional SDK-only [.NET 8 reference reader](../docs/unity-parameters.md#verify-the-round-trip); reads stdin, emits typed JSON, never edits Unity assets. |
+| `pnpm exec vitest run Tools/test/unity-parameters.test.mjs` | Test export and refusal paths; set `MECHFLOW_UNITY_CHECK_DLL` to the built reference reader to include the C# round trip. |
