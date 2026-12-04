@@ -86,8 +86,8 @@ reader only on a successful export, even when stdout is redirected to a file.
 The normal Node test gate exercises export; the C# suite runs only when the
 reader path is set. Neither tool writes files itself or calls Unity APIs.
 
-For T28, first confirm a disposable Unity project or explicitly authorized
-asset, Unity version, tick mapping, and the allowed field-to-asset mapping.
-The Editor preview must validate the contract before any Apply operation; a
-successful JSON deserialization alone is not validation. This .NET reader is
-protocol evidence, not proof that a specific Unity runtime or import UI works.
+The [T28 disposable Unity preview](unity-boundary-preview.md) validates this
+contract against a synthetic asset. It does not Apply. For a real project,
+confirm the Unity version, authorized asset, tick mapping and field mapping
+before building an Apply operation. This .NET reader alone is protocol
+evidence, not proof that a specific Unity runtime or import UI works.
