@@ -20,6 +20,7 @@ import { createRun, parseModelYaml, serializeModelYaml, validateModel, type Mode
 import { ECONOMY_KINDS } from "./layout/layered.js";
 import { subscribeModelWatch } from "./api/watch.js";
 import { useTheme } from "./theme.js";
+import { messages, UiTextContext, useUiText, type Locale, type UiText } from "./i18n.js";
 
 /**
  * App shell: a sidebar showing one game's folders and models (see folders.ts),
@@ -29,6 +30,19 @@ import { useTheme } from "./theme.js";
  * The graph itself is rendered by {@link GraphView} (kj1.2).
  */
 export function App(): JSX.Element {
+  const [locale, setLocale] = useState<Locale>("en");
+  useEffect(() => {
+    const previous = document.documentElement.lang;
+    document.documentElement.lang = locale;
+    return () => { document.documentElement.lang = previous; };
+  }, [locale]);
+  return <UiTextContext.Provider value={messages[locale]}>
+    <Workspace locale={locale} onLocale={setLocale} />
+  </UiTextContext.Provider>;
+}
+
+function Workspace({ locale, onLocale }: { locale: Locale; onLocale: (value: Locale) => void }): JSX.Element {
+  const text = useUiText();
   const [newName, setNewName] = useState("");
   const [managementError, setManagementError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -414,6 +428,11 @@ export function App(): JSX.Element {
       <aside className="sidebar">
         <div className="sidebar-head">
           <h1 className="brand">mechflow</h1>
+          <select data-testid="language-picker" aria-label={text.language} value={locale}
+            onChange={(event) => onLocale(event.target.value === "zh-CN" ? "zh-CN" : "en")}>
+            <option value="en" lang="en">English</option>
+            <option value="zh-CN" lang="zh-CN">简体中文</option>
+          </select>
           <button type="button" className="btn-ghost btn-icon theme-toggle" data-testid="theme-toggle"
             aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
             title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
@@ -494,12 +513,12 @@ export function App(): JSX.Element {
         </div>
       </aside>
       <main className="workspace">
-        {selectedPath === null && <div className="empty-state" data-testid="no-model">Select a model to open.</div>}
-        {loadingSelected && <div className="empty-state" data-testid="loading-model">Loading…</div>}
+        {selectedPath === null && <div className="empty-state" data-testid="no-model">{text.selectModel}</div>}
+        {loadingSelected && <div className="empty-state" data-testid="loading-model">{text.loading}</div>}
         {loadError && selectedPath !== null && (
           <div data-testid="load-error" className="alert">
             {loadError}
-            {fileMissing && <button type="button" onClick={closeMissingModel}>Close missing model</button>}
+            {fileMissing && <button type="button" onClick={closeMissingModel}>{text.closeMissing}</button>}
           </div>
         )}
         {selectedPath !== null && !loadingSelected && loaded !== null && (
@@ -530,24 +549,25 @@ interface YamlRequest {
   revision: number;
 }
 
-function diagnosticText(error: { path: string; message: string; line?: number }): string {
-  const location = error.path || (error.line === undefined ? "YAML" : `YAML line ${error.line}`);
+function diagnosticText(error: { path: string; message: string; line?: number }, text: UiText): string {
+  const location = error.path || (error.line === undefined ? "YAML" : text.yamlLine(error.line));
   return `${location}: ${error.message}`;
 }
 
 function checkSnapshot(source: Model | string) {
   const parsed = typeof source === "string" ? parseModelYaml(source) : validateModel(source);
-  if (!parsed.ok) return { schema: "invalid", errors: parsed.errors.map(diagnosticText) } as const;
+  if (!parsed.ok) return { schema: "invalid", errors: parsed.errors } as const;
   if (!parsed.model.nodes.some((node) => ECONOMY_KINDS.has(node.kind))) {
     return { schema: "valid", simulation: "not-applicable" } as const;
   }
   // This is a default initialization check, not a run or a guarantee for other options.
   const initialized = createRun(parsed.model, { seed: 0 });
   return initialized.ok ? { schema: "valid", simulation: "ready" } as const
-    : { schema: "valid", simulation: "blocked", errors: initialized.errors.map(diagnosticText) } as const;
+    : { schema: "valid", simulation: "blocked", errors: initialized.errors } as const;
 }
 
 function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirtyChange }: OpenModelProps): JSX.Element {
+  const text = useUiText();
   const [tab, setTab] = useState<"graph" | "yaml">("graph");
   const [yamlDraft, setYamlDraft] = useState(loaded.yaml ?? "");
   const [yamlBaseline, setYamlBaseline] = useState(loaded.yaml ?? "");
@@ -627,8 +647,9 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
   const pending = snapshot !== deferredSnapshot;
   const diagnostics = pending ? null : checked;
   const unsaved = tab === "yaml" ? yamlDirty : !!showingGraph && editorDirty;
-  const schemaErrors = diagnostics?.schema === "invalid" ? diagnostics.errors : [];
-  const simErrors = diagnostics?.schema === "valid" && diagnostics.simulation === "blocked" ? diagnostics.errors : [];
+  const schemaErrors = diagnostics?.schema === "invalid" ? diagnostics.errors.map((error) => diagnosticText(error, text)) : [];
+  const simErrors = diagnostics?.schema === "valid" && diagnostics.simulation === "blocked"
+    ? diagnostics.errors.map((error) => diagnosticText(error, text)) : [];
   const report = showingGraph && (editorDirty || editorHash !== loaded.hash)
     ? (draftReport?.model === model ? draftReport.report : null) : diskReport;
   const showYaml = (): void => {
@@ -646,7 +667,7 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
     setTab("yaml");
   };
   const showGraph = (): void => {
-    if (yamlDraft !== yamlEntry && !window.confirm("Discard unsaved YAML changes?")) return;
+    if (yamlDraft !== yamlEntry && !window.confirm(text.discardYaml)) return;
     setTab("graph");
   };
   const saveYaml = async (): Promise<void> => {
@@ -833,11 +854,11 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
   const validationErrors = loaded.errors ?? [];
   const validationDetails = validationErrors.length > 0 && (
     <section data-testid="validation-errors" className="alert" style={{ display: "block" }}>
-      <strong>Validation errors ({validationErrors.length})</strong>
+      <strong>{text.validationErrors} ({validationErrors.length})</strong>
       <ul data-testid="validation-error-list" style={{ margin: "4px 0 0", paddingLeft: 20 }}>
         {validationErrors.map((err, i) => (
           <li key={i} data-testid="validation-error">
-            {typeof err === "string" ? err : diagnosticText(err)}
+            {typeof err === "string" ? err : diagnosticText(err, text)}
           </li>
         ))}
       </ul>
@@ -861,10 +882,10 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
   };
   const graphReady = model !== null && model !== undefined && Array.isArray(model.nodes);
   const dockTabs: Array<{ id: DockTab; label: string; count?: number }> = [
-    { id: "findings", label: "Findings", count: findings.length },
-    { id: "interaction", label: "Interaction" },
-    { id: "simulate", label: "Simulate" },
-    { id: "search", label: "Search" },
+    { id: "findings", label: text.findings, count: findings.length },
+    { id: "interaction", label: text.interaction },
+    { id: "simulate", label: text.simulate },
+    { id: "search", label: text.search },
   ];
   return (
     <article data-testid="open-model" className="workspace" style={{ flex: 1 }}>
@@ -873,25 +894,25 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
           <h2 data-testid="model-name">{loaded.model?.name ?? path}</h2>
           <span data-testid="model-path" className="path">{path}</span>
         </div>
-        <nav aria-label="Model view" className="segmented">
+        <nav aria-label={text.modelView} className="segmented">
           <button type="button" data-testid="graph-tab" aria-current={tab === "graph" ? "page" : undefined}
-            onClick={showGraph}>Graph</button>
+            onClick={showGraph}>{text.graph}</button>
           <button type="button" data-testid="yaml-tab" aria-current={tab === "yaml" ? "page" : undefined}
             onClick={showYaml}>YAML</button>
         </nav>
         <div className="topbar-spacer" />
         {report && <ReportSummary summary={report.summary} onShow={showFindings} />}
       </header>
-      <div className="model-status" role="status" aria-label="Model state">
-        <span data-testid="file-status" className="badge">{fileMissing ? "File missing (local snapshot)" : "File loaded"}</span>
+      <div className="model-status" role="status" aria-label={text.modelState}>
+        <span data-testid="file-status" className="badge">{fileMissing ? text.fileMissing : text.fileLoaded}</span>
         <span data-testid="schema-status" className={`badge${diagnostics?.schema === "valid" ? " badge-ok" : ""}`}>
-          {pending ? "Checking schema…" : `${unsaved ? "Draft" : "Model"} schema ${diagnostics?.schema ?? "invalid"}`}
+          {pending ? text.schemaPending : diagnostics?.schema === "valid"
+            ? (unsaved ? text.draftValid : text.modelValid) : (unsaved ? text.draftInvalid : text.modelInvalid)}
         </span>
         <span data-testid="simulation-status" className="badge">
-          {pending || diagnostics?.schema !== "valid" ? "Default simulation not checked"
-            : diagnostics.simulation === "ready" ? "Default simulation can initialize"
-            : diagnostics.simulation === "blocked" ? "Default simulation cannot initialize"
-            : "No economy simulation"}
+          {pending || diagnostics?.schema !== "valid" ? text.simUnchecked
+            : diagnostics.simulation === "ready" ? text.simReady
+            : diagnostics.simulation === "blocked" ? text.simBlocked : text.noEconomy}
         </span>
       </div>
       {simErrors.length > 0 && <ul data-testid="simulation-diagnostics" className="model-diagnostics alert">
@@ -901,16 +922,14 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
         {schemaErrors.map((error, index) => <li key={index}>{error}</li>)}
       </ul>}
       {report?.truncated && <p data-testid="analysis-truncated" className="alert">
-        Partial analysis. Some checks or results were cut short: {report.incomplete?.join(", ") || "analysis limits"}.
+        {text.partialAnalysis} {report.incomplete?.join(", ") || text.analysisLimits}.
       </p>}
 
       {tab === "yaml" ? (
         <section data-testid="yaml-editor" className="yaml-view">
-          <label htmlFor="yaml-source" className="muted">Model YAML</label>
+          <label htmlFor="yaml-source" className="muted">{text.modelYaml}</label>
           {readOnly && <>
-            <p className="muted">{yamlDirty
-              ? "Read only: the file on disk is invalid. You can copy your local draft below."
-              : "Read only. Copy this YAML to a separate file to repair it."}</p>
+            <p className="muted">{yamlDirty ? text.readOnlyDraft : text.readOnly}</p>
             {validationDetails}
           </>}
           <textarea id="yaml-source" data-testid="yaml-source" value={readOnly && !yamlDirty ? loaded.yaml : yamlDraft}
@@ -920,15 +939,15 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
               setYamlDraft(event.target.value); setYamlErrors([]); setYamlConflict(false);
             }} />
           {!readOnly && yamlConflict && <div role="alert" data-testid="yaml-conflict" className="alert">
-            Save refused. Copy any edits you need before reloading; Reload discards the local draft.
-            <button type="button" onClick={() => void reloadYaml()} disabled={yamlSaving}>Reload</button>
+            {text.yamlConflict}
+            <button type="button" onClick={() => void reloadYaml()} disabled={yamlSaving}>{text.reload}</button>
           </div>}
           {(schemaErrors.length > 0 || yamlErrors.length > 0) && <ul role="alert" data-testid="yaml-errors" className="model-diagnostics alert">
             {[...schemaErrors, ...yamlErrors].map((error, index) => <li key={index}>{error}</li>)}
           </ul>}
           {!readOnly && <div className="yaml-actions">
             <button type="button" data-testid="save-yaml" className="btn-primary" onClick={() => void saveYaml()}
-              disabled={yamlSaving || fileMissing || diagnostics?.schema === "invalid"}>Save YAML</button>
+              disabled={yamlSaving || fileMissing || diagnostics?.schema === "invalid"}>{text.saveYaml}</button>
           </div>}
         </section>
       ) : (
@@ -936,8 +955,8 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
         <div className="center">
           {((!readOnly && (graphConflict || graphSaveError)) || validationDetails) && <div className="banners">
             {!readOnly && graphConflict && <div role="alert" data-testid="graph-conflict" className="alert">
-              This model changed on disk. Reload discards the local graph edits so you can review the new version.
-              <button type="button" data-testid="graph-conflict-reload" onClick={reloadRemote}>Reload</button>
+              {text.graphConflict}
+              <button type="button" data-testid="graph-conflict-reload" onClick={reloadRemote}>{text.reload}</button>
             </div>}
             {!readOnly && !graphConflict && graphSaveError && <p role="alert" className="alert">{graphSaveError}</p>}
             {validationDetails}
@@ -958,7 +977,7 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
           </div>
 
           <section className="dock" data-open={dockOpen} data-testid="dock">
-            <div className="dock-tabs" role="tablist" aria-label="Analysis panels">
+            <div className="dock-tabs" role="tablist" aria-label={text.analysisPanels}>
               {dockTabs.map((t) => (
                 <button key={t.id} type="button" role="tab" data-testid={`dock-tab-${t.id}`}
                   aria-selected={dockOpen && dockTab === t.id} onClick={() => selectDockTab(t.id)}>
@@ -968,8 +987,8 @@ function OpenModel({ path, loaded, report: diskReport, fileMissing, onDraftDirty
               ))}
               <div className="topbar-spacer" />
               <button type="button" className="btn-ghost btn-icon" data-testid="dock-toggle"
-                aria-label={dockOpen ? "Collapse panel" : "Expand panel"}
-                title={dockOpen ? "Collapse panel" : "Expand panel"}
+                aria-label={dockOpen ? text.collapsePanel : text.expandPanel}
+                title={dockOpen ? text.collapsePanel : text.expandPanel}
                 onClick={() => setDockOpen(!dockOpen)}>{dockOpen ? "▾" : "▴"}</button>
             </div>
             {/* Panels stay mounted while hidden so runs, searches and chart
