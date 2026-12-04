@@ -99,9 +99,33 @@ so clients cannot correlate that error to a particular call by ID.
 | `optimize_player` | Play the model with a greedy lookahead player and compare it with the intended strategies. |
 | `possibility_space` | Count viable strategies among the evaluated candidates and compare their robustness. |
 
+### Opt-in read-only receipts
+
+The existing 16 tools and their default responses are unchanged. For the
+versioned [experiment contract](run-experiments.md), call:
+
+- `read_model` with `{ "path": "economy.yaml", "formatVersion": 1 }`: returns
+  `formatVersion`, canonical model `path`, `inputBytes`, `inputDigest`, `baseHash`,
+  `schemaValid`, `resultKind`, `endReason`, and `errors`, without returning the
+  YAML or parsed model. `schemaValid` is `null` if the file could not be parsed
+  as a document (e.g. inaccessible or invalid UTF-8); `false` means a schema or
+  YAML diagnostic was returned. `completed` here means validation passed, not
+  that simulation can initialize.
+- `simulate` with `{ "path": "economy.yaml", "seed": 42, "steps": 12, "formatVersion": 1 }`:
+  returns the same JSON envelope as the CLI single run, with the process's
+  optional `MECHFLOW_ENGINE_COMMIT`. Do not combine the opt-in with
+  `interactive`, `pools`, or `detail`; these are for the legacy response.
+
+Invalid versions/combinations are JSON-RPC parameter errors. Accepted requests
+with invalid/failed/bounded outcomes return a JSON receipt and `isError: true`.
+These reads do not perform swap recovery or write to the model tree. They are
+not an account permission mode: write tools still exist on the normal server.
+A client restricted to experiments should allowlist these calls, or use the
+read-only CLI. A version hash is never write approval.
+
 ### The `simulate` tool
 
-`simulate` takes `{ path, seed, steps, interactive?, pools?, detail? }` and
+Without the opt-in, `simulate` takes `{ path, seed, steps, interactive?, pools?, detail? }` and
 runs the model as described in [simulation semantics](simulation-semantics.md).
 `seed` is a required [safe integer](simulation-semantics.md#randomness),
 including zero and negative values. To repeat a run, use the same reviewed

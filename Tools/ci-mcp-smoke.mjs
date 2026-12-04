@@ -3,6 +3,7 @@
 // 2026-12-03; requires Node 22+ and the workspace's locked MCP SDK.
 // Related: .github/workflows/ci.yml and fixtures/examples/starvation.yaml.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -58,7 +59,47 @@ try {
   const goldenPayload = { ...trace, path: "via-mcp.yaml" };
   const traceSha256 = createHash("sha256").update(JSON.stringify(goldenPayload)).digest("hex");
   assert.equal(traceSha256, "8970b23c8ff5c82a4fb5283068d3ac5ea5b2c6938fe08f3cdc8627eced471002");
-  console.log(JSON.stringify({ platform: process.platform, tools: tools.length, traceSha256 }));
+  const inputDigest = `sha256:${createHash("sha256").update(yaml).digest("hex")}`;
+  const validation = await call("read_model", { path: id, formatVersion: 1 });
+  assert.equal(validation.formatVersion, 1);
+  assert.equal(validation.schemaValid, true);
+  assert.equal(validation.inputDigest, inputDigest);
+  assert.equal(validation.baseHash, read.hash);
+  assert.equal(validation.yaml, undefined);
+  const receipt = await call("simulate", { ...options, formatVersion: 1 });
+  assert.equal(receipt.manifest.formatVersion, 1);
+  assert.equal(receipt.manifest.inputDigest, inputDigest);
+  assert.equal(receipt.manifest.resultKind, "completed");
+  assert.deepEqual([receipt.result.trace.initial.amounts.stockpile, receipt.result.trace.steps.at(-1).amounts.stockpile], [30, 2]);
+  const cli = execFileSync(process.execPath, [join(repo, "Tools/run-experiment.mjs"), "--models", root,
+    "--path", id, "--seed=42", "--steps", "12"], { timeout: 10_000, encoding: "utf8" });
+  // A local launcher may pass different provenance metadata to the two processes.
+  const fromCli = JSON.parse(cli);
+  assert.deepEqual({ ...fromCli, manifest: { ...fromCli.manifest, engineCommit: receipt.manifest.engineCommit } }, receipt);
+
+  const invalidId = "invalid.yaml";
+  const invalidYaml = "version: 2\nname: Future\n";
+  await writeFile(join(root, invalidId), invalidYaml, { flag: "wx" });
+  for (const [name, args] of [["read_model", {}], ["simulate", options]]) {
+    const invalid = await client.callTool({ name, arguments: { ...args, path: invalidId, formatVersion: 1 } }, undefined, deadline);
+    assert.equal(invalid.isError, true);
+    const body = JSON.parse(invalid.content[0].text);
+    assert.equal((body.manifest ?? body).endReason, "schema");
+    if (name === "read_model") assert.equal(body.schemaValid, false);
+    else assert.equal(body.result, null);
+  }
+  assert.equal(await readFile(join(root, invalidId), "utf8"), invalidYaml);
+  const denied = await client.callTool({ name: "read_model",
+    arguments: { path: "../unavailable.yaml", formatVersion: 1 } }, undefined, deadline);
+  assert.equal(denied.isError, true);
+  assert.equal(JSON.parse(denied.content[0].text).path, null);
+  assert.ok(!denied.content[0].text.includes("unavailable.yaml"));
+  await assert.rejects(() => client.callTool({ name: "simulate",
+    arguments: { ...options, formatVersion: 1, detail: "summary" } }, undefined, deadline), { code: -32602 });
+  await assert.rejects(() => client.callTool({ name: "read_model",
+    arguments: { path: id, formatVersion: 2 } }, undefined, deadline), { code: -32602 });
+  assert.equal(await readFile(join(root, id), "utf8"), yaml);
+  console.log(JSON.stringify({ platform: process.platform, tools: tools.length, traceSha256, receiptVersion: 1 }));
 } finally {
   try {
     await client.close();

@@ -58,6 +58,23 @@ async function readInput(root: string, id: string): Promise<Input> {
     : { ...source, ok: false, reason: "schema", errors: parsed.errors };
 }
 
+function sourceReceipt(input: Input): InputReceipt {
+  const { path, inputBytes, inputDigest, baseHash } = input;
+  return { path, inputBytes, inputDigest, baseHash };
+}
+
+/** Validate exact bytes without returning the YAML or testing simulation readiness. */
+export async function inspectExperimentInput(root: string, id: string) {
+  const input = await readInput(root, id);
+  return {
+    formatVersion: EXPERIMENT_VERSION, ...sourceReceipt(input),
+    schemaValid: input.ok ? true : input.reason === "schema" ? false : null,
+    resultKind: input.ok ? "completed" : input.reason === "inputBudget" ? "bounded" : "invalid",
+    endReason: input.ok ? "schemaValid" : input.reason,
+    errors: input.ok ? [] : input.errors,
+  };
+}
+
 export interface ExperimentOptions {
   seed: number;
   steps: number;
@@ -85,9 +102,7 @@ export async function runExperiment(root: string, id: string, request: Experimen
   const options = { steps, runs: runs ?? null };
   const amount = runs ?? 1;
   const input = await readInput(root, id);
-  const provenance = {
-    path: input.path, inputBytes: input.inputBytes, inputDigest: input.inputDigest, baseHash: input.baseHash,
-  };
+  const provenance = sourceReceipt(input);
   const validOptions = Number.isSafeInteger(seed) && Number.isSafeInteger(steps) && steps >= 1 && steps <= MAX_STEPS &&
     Number.isSafeInteger(amount) && amount >= 1 && amount <= MAX_RUNS;
   const work = input.ok && validOptions ? modelWork(input.model, steps, amount) : null;
