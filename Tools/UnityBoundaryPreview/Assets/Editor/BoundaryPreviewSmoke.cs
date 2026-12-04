@@ -1,5 +1,5 @@
 // 用途：在一次性工程验证 T28 参数差异、拒绝路径、资产只读性和窗口入口。
-// 用法：Unity -batchmode -executeMethod Mechflow.UnityBoundaryPreview.BoundaryPreviewSmoke.Run（或 RunWindow）
+// 用法：Unity -batchmode -executeMethod Mechflow.UnityBoundaryPreview.BoundaryPreviewSmoke.Run（或 RunWindow / RunWindowWithoutFixture）
 // 2026-12-04；Unity 2022.3 Editor，无额外测试包；参见 docs/unity-boundary-preview.md。
 using System;
 using System.IO;
@@ -90,11 +90,12 @@ namespace Mechflow.UnityBoundaryPreview
             var window = Resources.FindObjectsOfTypeAll<BoundaryParameterPreviewWindow>().Single();
             try
             {
-                // 走窗口按钮/对象框使用的入口；不伪造鼠标事件，也不改写参数文件。
-                window.Fixture = asset;
+                // 不先拖拽资产：走窗口按钮的入口，不伪造鼠标事件，也不改写参数文件。
+                Require(window.Fixture == null, "Expected a fresh window without a selected test asset");
                 for (int i = 0; i < 2; i++)
                 {
                     window.RefreshPreview();
+                    Require(window.Fixture == asset, "Preview must select the bundled test asset without a drag");
                     var diff = window.Snapshot;
                     Require(window.Error == null && diff != null &&
                         diff.CurrentRecruitsPerRound == 2 && diff.CurrentTrainingRoundsPerTick == 2 &&
@@ -105,7 +106,25 @@ namespace Mechflow.UnityBoundaryPreview
                 Require(window.Snapshot == null && window.Error == null, "Clearing the fixture must clear the window state");
                 Require(asset.RecruitsPerRound == 2 && asset.TrainingRoundsPerTick == 2 && !EditorUtility.IsDirty(asset),
                     "The window changed the fixture");
-                Debug.Log($"MECHFLOW_T28_WINDOW PASS unity={Application.unityVersion} diff=(2,2)->(4,4) repeated=2 selectionCleared=true unchanged=true");
+                Debug.Log($"MECHFLOW_T28_WINDOW PASS unity={Application.unityVersion} diff=(2,2)->(4,4) repeated=2 defaultFixture=true selectionCleared=true unchanged=true");
+            }
+            finally { window.Close(); }
+        }
+
+        public static void RunWindowWithoutFixture()
+        {
+            RequireDisposableBatch();
+            var assetFile = Path.Combine(Path.GetDirectoryName(Application.dataPath), AssetPath);
+            Require(!File.Exists(assetFile) && !File.Exists(assetFile + ".meta"), "Run before preparing the disposable fixture");
+            Require(EditorApplication.ExecuteMenuItem(BoundaryParameterPreviewWindow.MenuPath), "Preview menu is unavailable");
+            var window = Resources.FindObjectsOfTypeAll<BoundaryParameterPreviewWindow>().Single();
+            try
+            {
+                window.RefreshPreview();
+                Require(window.Fixture == null && window.Snapshot == null &&
+                    window.Error?.Contains(AssetPath) == true, "Preview must explain where the missing test asset belongs");
+                Require(!File.Exists(assetFile) && !File.Exists(assetFile + ".meta"), "Preview created a test asset or meta");
+                Debug.Log("MECHFLOW_T28_MISSING_FIXTURE PASS explained=true created=false");
             }
             finally { window.Close(); }
         }

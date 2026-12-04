@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -24,13 +25,16 @@ namespace Mechflow.UnityBoundaryPreview
         internal int TrainingRoundsPerTick { get; }
         internal string EngineCommit { get; }
         internal string InputDigest { get; }
+        // 与 DTO 里的模型指纹不同：锁定本次预览读到的原始参数包字节。
+        internal string DocumentDigest { get; }
 
-        private BoundaryParameterDocument(int recruits, int training, string commit, string digest)
+        private BoundaryParameterDocument(int recruits, int training, string commit, string digest, string documentDigest)
         {
             RecruitsPerRound = recruits;
             TrainingRoundsPerTick = training;
             EngineCommit = commit;
             InputDigest = digest;
+            DocumentDigest = documentDigest;
         }
 
         internal static BoundaryParameterDocument Read(Stream input)
@@ -72,7 +76,9 @@ namespace Mechflow.UnityBoundaryPreview
             var training = Field<int>(parameters, "trainingRoundsPerTick");
             if (recruits < 1 || recruits > 5 || training < 1 || training > 5)
                 throw Invalid("Both counts must be integers from 1 to 5.");
-            return new BoundaryParameterDocument(recruits, training, commit, digest);
+            using var sha256 = SHA256.Create();
+            var documentDigest = Convert.ToBase64String(sha256.ComputeHash(bytes, 0, length));
+            return new BoundaryParameterDocument(recruits, training, commit, digest, documentDigest);
         }
 
         private static T Field<T>(Dictionary<string, object> value, string key) =>

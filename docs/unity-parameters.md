@@ -86,8 +86,9 @@ reader only on a successful export, even when stdout is redirected to a file.
 The normal Node test gate exercises export; the C# suite runs only when the
 reader path is set. Neither tool writes files itself or calls Unity APIs.
 
-The [T28 disposable Unity preview](unity-boundary-preview.md) validates this
-contract against a synthetic asset. It does not Apply. For a real project,
-confirm the Unity version, authorized asset, tick mapping and field mapping
-before building an Apply operation. This .NET reader alone is protocol
-evidence, not proof that a specific Unity runtime or import UI works.
+The [disposable Unity preview](unity-boundary-preview.md) validates this
+contract against a synthetic asset and is read-only by default. Its optional
+T29 Apply/Undo trial is only for an explicitly opted-in fixture. For a real
+project, confirm the Unity version, authorized asset, tick mapping and field
+mapping separately. This .NET reader alone is protocol evidence, not proof
+that a specific Unity runtime or import UI works.

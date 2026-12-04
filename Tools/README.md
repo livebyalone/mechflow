@@ -16,3 +16,6 @@ existing workspace packages; no separate install or running server is needed.
 | `dotnet UnityParameterCheck.dll < parameters.json` | Optional SDK-only [.NET 8 reference reader](../docs/unity-parameters.md#verify-the-round-trip); reads stdin, emits typed JSON, never edits Unity assets. |
 | `pnpm exec vitest run Tools/test/unity-parameters.test.mjs` | Test export and refusal paths; set `MECHFLOW_UNITY_CHECK_DLL` to the built reference reader to include the C# round trip. |
 | `Tools/UnityBoundaryPreview/` | Disposable [Unity Editor preview fixture](../docs/unity-boundary-preview.md). Copy it to a scratch directory; run the batch check or inspect the two changes without writing to an asset. |
+
+The same template includes the optional [T29 Apply/Undo smoke](../docs/unity-boundary-preview.md#batch-verification).
+Run it only in a separate QA copy with explicit opt-in for the fixture GUID.
