@@ -309,7 +309,9 @@ function renderFlowEdge(data: Partial<FlowEdgeData>): JSX.Element {
   // FlowEdge reads the node cards from the React Flow store.
   return (
     <ReactFlowProvider>
-      <FlowEdge {...props} />
+      <svg>
+        <FlowEdge {...props} />
+      </svg>
     </ReactFlowProvider>
   );
 }
@@ -330,7 +332,7 @@ describe("FlowEdge highlighting", () => {
     render(renderFlowEdge({ highlighted: false }));
     const edge = screen.getByTestId("flow-edge");
     expect(edge.getAttribute("data-highlighted")).toBe("false");
-    // The dim opacity is applied to the svg wrapper, not the path.
+    // Dim the whole edge, including its badge, not just the path.
     expect(edge.parentElement?.style.opacity).toBe("0.3");
   });
 });

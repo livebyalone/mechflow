@@ -28,6 +28,14 @@ describe("theme", () => {
   });
 });
 
+function EdgeLayer({ children }: { children: React.ReactNode }): JSX.Element {
+  return (
+    <ReactFlowProvider>
+      <svg data-testid="edge-layer">{children}</svg>
+    </ReactFlowProvider>
+  );
+}
+
 describe("moving edges", () => {
   it("pulses a signalling state edge and shows the source's new value", () => {
     const props = {
@@ -35,7 +43,7 @@ describe("moving edges", () => {
       sourcePosition: Position.Right, targetPosition: Position.Left, label: "roll",
       data: { kind: "state", polarity: "+", signal: 0.640625, movedStep: 3 },
     } as unknown as EdgeProps<FlowEdgeData>;
-    const { container } = render(<ReactFlowProvider><FlowEdge {...props} /></ReactFlowProvider>);
+    const { container } = render(<FlowEdge {...props} />, { wrapper: EdgeLayer });
     expect(container.querySelector('[data-testid="flow-edge"]')?.getAttribute("class")).toBe("signal-pulse");
     expect(container.querySelector('[data-testid="edge-moved"]')?.textContent).toBe("0.64");
   });
@@ -53,10 +61,22 @@ describe("moving edges", () => {
     data: { kind: "flow", moving },
   }) as unknown as EdgeProps<FlowEdgeData>;
 
+  it("draws both edges in the canvas viewport without creating per-edge viewports", () => {
+    render(<><FlowEdge {...edge(false)} /><FlowEdge {...edge(false)} id="f" /></>, {
+      wrapper: EdgeLayer,
+    });
+    const layer = screen.getByTestId("edge-layer");
+    const paths = layer.querySelectorAll<SVGPathElement>('[data-testid="flow-edge"]');
+    expect(Array.from(paths, (path) => path.ownerSVGElement?.getAttribute("data-testid"))).toEqual([
+      "edge-layer",
+      "edge-layer",
+    ]);
+  });
+
   it("streams dots along an edge only while it moves resources", () => {
-    const { container, rerender } = render(<ReactFlowProvider><FlowEdge {...edge(false)} /></ReactFlowProvider>);
+    const { container, rerender } = render(<FlowEdge {...edge(false)} />, { wrapper: EdgeLayer });
     expect(container.querySelector('[data-testid="flow-pulse"]')).toBeNull();
-    rerender(<ReactFlowProvider><FlowEdge {...edge(true)} /></ReactFlowProvider>);
+    rerender(<FlowEdge {...edge(true)} />);
     const pulse = container.querySelector('[data-testid="flow-pulse"]');
     expect(pulse?.getAttribute("class")).toBe("flow-pulse");
     expect(pulse?.getAttribute("d")).toBe(container.querySelector('[data-testid="flow-edge"]')?.getAttribute("d"));
@@ -65,15 +85,15 @@ describe("moving edges", () => {
   it("sends one token per resource moved, capped, keyed on the step", () => {
     const moved = (amount: number, step: number) =>
       ({ ...edge(true), data: { kind: "flow", rate: "2", moving: true, movedAmount: amount, movedStep: step } }) as unknown as EdgeProps<FlowEdgeData>;
-    const { container, rerender } = render(<ReactFlowProvider><FlowEdge {...edge(false)} /></ReactFlowProvider>);
+    const { container, rerender } = render(<FlowEdge {...edge(false)} />, { wrapper: EdgeLayer });
     expect(container.querySelector('[data-testid="flow-tokens"]')).toBeNull();
-    rerender(<ReactFlowProvider><FlowEdge {...moved(3, 1)} /></ReactFlowProvider>);
+    rerender(<FlowEdge {...moved(3, 1)} />);
     // The rate stays on the badge; the amount moved shows beside it.
     expect(container.querySelector('[data-testid="edge-badge"] text')?.textContent).toBe("2");
     expect(container.querySelector('[data-testid="edge-moved"]')?.textContent).toBe("3");
     const first = container.querySelector('[data-testid="flow-tokens"]');
     expect(first?.querySelectorAll("circle").length).toBe(3);
-    rerender(<ReactFlowProvider><FlowEdge {...moved(50, 2)} /></ReactFlowProvider>);
+    rerender(<FlowEdge {...moved(50, 2)} />);
     const second = container.querySelector('[data-testid="flow-tokens"]');
     expect(second?.querySelectorAll("circle").length).toBe(MAX_TOKENS);
     // A new step mounts a new group, so the SVG animation starts over.

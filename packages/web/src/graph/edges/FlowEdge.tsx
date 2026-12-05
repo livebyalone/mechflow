@@ -85,8 +85,9 @@ export function FlowEdge({
   const highlighted = data?.highlighted ?? true;
   const dash = kind === "state" || starved ? "6 4" : "0";
 
+  // React Flow's edge layer already supplies an overflow-visible SVG in flow coordinates.
   return (
-    <svg style={{ ...overlay, opacity: highlighted ? 1 : 0.3 }}>
+    <g style={{ pointerEvents: "none", opacity: highlighted ? 1 : 0.3 }}>
       <defs>
         <marker
           id={markerId}
@@ -190,7 +191,7 @@ export function FlowEdge({
           )}
         </g>
       )}
-    </svg>
+    </g>
   );
 }
 
@@ -208,13 +209,3 @@ export function startTokens(group: SVGGElement | null): void {
     a.beginElementAt?.(Number(a.dataset.delay ?? 0));
   });
 }
-
-const overlay: React.CSSProperties = {
-  position: "absolute",
-  inset: 0,
-  // Layout positions can be negative; without this the svg clips those edges.
-  overflow: "visible",
-  pointerEvents: "none",
-  width: "100%",
-  height: "100%",
-};

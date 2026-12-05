@@ -78,21 +78,23 @@ describe("label placement", () => {
     const { container } = render(
       <ReactFlowProvider>
         <Cards />
-        <FlowEdge
-          {...({
-            id: "ac",
-            source: "a",
-            target: "c",
-            sourceX: 92,
-            sourceY: 0,
-            targetX: 600,
-            targetY: 0,
-            sourcePosition: Position.Right,
-            targetPosition: Position.Left,
-            label: "wages",
-            data: { kind: "flow" },
-          } as unknown as EdgeProps<FlowEdgeData>)}
-        />
+        <svg>
+          <FlowEdge
+            {...({
+              id: "ac",
+              source: "a",
+              target: "c",
+              sourceX: 92,
+              sourceY: 0,
+              targetX: 600,
+              targetY: 0,
+              sourcePosition: Position.Right,
+              targetPosition: Position.Left,
+              label: "wages",
+              data: { kind: "flow" },
+            } as unknown as EdgeProps<FlowEdgeData>)}
+          />
+        </svg>
       </ReactFlowProvider>,
     );
     const g = container.querySelector('[data-edge-id="ac"] ~ g');
