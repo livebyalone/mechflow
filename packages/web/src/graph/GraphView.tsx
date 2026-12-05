@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { shallow } from "zustand/shallow";
 import ReactFlow, {
   applyEdgeChanges,
   applyNodeChanges,
@@ -63,9 +64,19 @@ import { useUiText } from "../i18n.js";
 
 type FlowStoreLike = ReturnType<typeof useStoreApi>;
 
+// A run creates fresh data objects even when a pool's amount or an edge's
+// starvation is unchanged. Compare their values as well as all the outer
+// props; a new movedStep must still reach the edge's token animation.
+function sameRendererProps<P extends { data?: unknown }>(
+  { data: beforeData, ...before }: P,
+  { data: afterData, ...after }: P,
+): boolean {
+  return shallow(before, after) && shallow(beforeData, afterData);
+}
+
 /** Map each core node `kind` to its custom React Flow renderer (with handles). */
 const nodeTypes: Record<string, React.ComponentType<NodeProps>> = {
-  pool: connectable(PoolNode, { symbol: true }),
+  pool: memo(connectable(PoolNode, { symbol: true }), sameRendererProps),
   source: connectable(SourceNode, { symbol: true }),
   drain: connectable(DrainNode, { symbol: true }),
   converter: connectable(ConverterNode, { symbol: true }),
@@ -77,7 +88,7 @@ const nodeTypes: Record<string, React.ComponentType<NodeProps>> = {
 };
 
 const edgeTypes: Record<string, React.ComponentType<EdgeProps>> = {
-  [FLOW_EDGE_TYPE]: FlowEdge,
+  [FLOW_EDGE_TYPE]: memo(FlowEdge, sameRendererProps),
   [GHOST_EDGE_TYPE]: GhostEdge,
   [WAVE_EDGE_TYPE]: WaveEdge,
   [PROPERTY_EDGE_TYPE]: PropertyLink,
@@ -117,22 +128,25 @@ export function GraphView({
   const text = useUiText();
   const wellFormed =
     !!model && Array.isArray(model.nodes) && Array.isArray(model.edges);
+  const canvasModel = wellFormed ? model : null;
   const openPath = useEditorStore((s) => s.path);
-  const [flowGraph, setFlowGraph] = useState(() => wellFormed && model
-    ? toFlow(model, layoutNewNodes(model, new Map())) : { nodes: [], edges: [] });
-  const previousModel = useRef<Model | null>(model);
+  const [flowGraph, setFlowGraph] = useState(() => canvasModel
+    ? toFlow(canvasModel, layoutNewNodes(canvasModel, new Map())) : { nodes: [], edges: [] });
+  const previousModel = useRef(canvasModel);
   // An edge just added from a ghost edge's Connect; the next model sync marks it
   // selected so the canvas agrees with the inspector.
   const selectOnSync = useRef<string | null>(null);
 
   useEffect(() => {
     const previous = previousModel.current;
+    // The lazy initializer already mapped the model passed on mount.
+    if (previous === canvasModel) return;
     // Read now: the updater below runs later, after the ref is cleared.
     const selectId = selectOnSync.current;
     setFlowGraph((current) => {
       const onCanvas = new Map(current.nodes.map((node) => [node.id, node.position]));
-      const next = wellFormed && model
-        ? toFlow(model, layoutNewNodes(model, onCanvas))
+      const next = canvasModel
+        ? toFlow(canvasModel, layoutNewNodes(canvasModel, onCanvas))
         : { nodes: [], edges: [] };
       const nodesById = new Map(current.nodes.map((node) => [node.id, node]));
       const edgesById = new Map(current.edges.map((edge) => [edge.id, edge]));
@@ -142,7 +156,7 @@ export function GraphView({
           const existing = nodesById.get(node.id);
           if (!existing) return node;
           const oldPosition = previousPositions.get(node.id);
-          const newPosition = model?.nodes.find((item) => item.id === node.id)?.position;
+          const newPosition = node.data.node.position;
           // A position removed (by undoing a Re-layout) leaves the node where it is.
           const positionChanged =
             !!newPosition && (oldPosition?.x !== newPosition.x || oldPosition?.y !== newPosition.y);
@@ -158,9 +172,9 @@ export function GraphView({
         })),
       };
     });
-    previousModel.current = model;
+    previousModel.current = canvasModel;
     selectOnSync.current = null;
-  }, [model, wellFormed]);
+  }, [canvasModel]);
 
   // Memoize so the `nodes`/`edges` props keep a stable reference across
   // relayout re-renders; otherwise React Flow would reset the positions set by
@@ -301,11 +315,19 @@ export function GraphView({
     { a: string; b: string; reasons: string[] } | null
   >(null);
 
-  const onEdgeClick = (_event: React.MouseEvent, edge: Edge): void => {
+  // React Flow also forwards these callbacks to every node/edge wrapper.
+  const onEdgeClick = useCallback((_event: React.MouseEvent, edge: Edge): void => {
     if (edge.type !== GHOST_EDGE_TYPE) return;
     setPending(null);
     setGhost({ a: edge.source, b: edge.target, reasons: edge.data?.reasons ?? [] });
-  };
+  }, []);
+
+  const onNodeClick = useCallback((_event: React.MouseEvent, node: Node): void => {
+    // Clicking a pool shows or hides its series in the simulation charts.
+    if (canvasModel?.nodes.find((n) => n.id === node.id)?.kind !== "pool") return;
+    const pools = canvasModel.nodes.filter((n) => n.kind === "pool").map((n) => n.id);
+    useRunStore.getState().togglePool(node.id, pools);
+  }, [canvasModel]);
 
   const connectGhost = (): void => {
     const { model: open, addEdge } = useEditorStore.getState();
@@ -471,12 +493,7 @@ export function GraphView({
         onDrop={onDrop}
         onConnect={onConnect}
         onEdgeClick={onEdgeClick}
-        onNodeClick={(_event, node) => {
-          // Clicking a pool shows or hides its series in the simulation charts.
-          if (model.nodes.find((n) => n.id === node.id)?.kind !== "pool") return;
-          const pools = model.nodes.filter((n) => n.kind === "pool").map((n) => n.id);
-          useRunStore.getState().togglePool(node.id, pools);
-        }}
+        onNodeClick={onNodeClick}
         onNodeDragStop={onNodeDragStop}
         onNodesChange={(changes) => setFlowGraph((current) => ({
           ...current,
