@@ -101,9 +101,25 @@ const CLEARANCE = 6;
 
 /** How much of the curve's sampled length runs inside the obstacles. */
 function hits(path: FloatingPath, obstacles: readonly Box[]): number {
+  if (obstacles.length === 0) return 0;
   // Skip the ends, which sit on the curve's own nodes.
-  return path.points.slice(1, -1).filter((p) =>
-    obstacles.some((o) =>
+  const samples = path.points.slice(1, -1);
+  let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+  for (const { x, y } of samples) {
+    if (x < left) left = x;
+    if (x > right) right = x;
+    if (y < top) top = y;
+    if (y > bottom) bottom = y;
+  }
+  // A box outside these bounds cannot contain any tested sample. Keep the
+  // exact per-point and strict margin tests for boxes that could still hit.
+  const nearby = obstacles.filter((o) =>
+    right > o.x - CLEARANCE && left < o.x + o.width + CLEARANCE &&
+    bottom > o.y - CLEARANCE && top < o.y + o.height + CLEARANCE,
+  );
+  if (nearby.length === 0) return 0;
+  return samples.filter((p) =>
+    nearby.some((o) =>
       p.x > o.x - CLEARANCE && p.x < o.x + o.width + CLEARANCE &&
       p.y > o.y - CLEARANCE && p.y < o.y + o.height + CLEARANCE,
     ),
