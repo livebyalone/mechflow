@@ -12,14 +12,19 @@ import {
   tempPath,
 } from "../src/index.js";
 
-const race = vi.hoisted(() => ({ beforeList: null as null | ((path: string) => void) }));
+const race = vi.hoisted(() => ({
+  beforeList: null as null | ((path: string) => void),
+  afterList: null as null | ((path: string) => void),
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return {
     ...fs,
     readdirSync: ((path, options) => {
       if (typeof path === "string") race.beforeList?.(path);
-      return fs.readdirSync(path, options);
+      const entries = fs.readdirSync(path, options);
+      if (typeof path === "string") race.afterList?.(path);
+      return entries;
     }) as typeof fs.readdirSync,
   };
 });
@@ -39,6 +44,7 @@ beforeEach(() => {
 
 afterEach(() => {
   race.beforeList = null;
+  race.afterList = null;
   rmSync(workspace, { recursive: true, force: true });
 });
 
@@ -119,6 +125,15 @@ describe("model directory policy", () => {
     expect(readModelText(alias)).toBeNull();
   });
 
+  it.each(["swap", "ordinary"] as const)("rejects a persistent third (%s) link", (other) => {
+    const target = join(root, "stock.yaml");
+    writeFileSync(target, "committed\n");
+    linkSync(target, tempPath(target));
+    linkSync(target, other === "swap" ? asidePath(target) : join(sibling, "alias.yaml"));
+    expect(resolveModelPath(root, "stock.yaml")).toBeNull();
+    expect(readModelText(target)).toBeNull();
+  });
+
   it.each(["missing", "file"] as const)("resolves a model as %s when a second swap advances during inspection", (kind) => {
     const model = "stock.yaml";
     const target = join(root, model);
@@ -139,6 +154,26 @@ describe("model directory policy", () => {
       }
     };
     expect(resolveModelPath(root, model)).toMatchObject({ path: model, kind, parentExists: true });
+  });
+
+  it("rechecks a model whose swap sibling changed without changing its link count", () => {
+    const model = "stock.yaml";
+    const directory = realpathSync.native(root);
+    const target = join(directory, model);
+    const temp = tempPath(target);
+    const aside = asidePath(target);
+    writeFileSync(temp, "committed\n");
+    linkSync(temp, target);
+    race.afterList = (path) => {
+      if (path !== directory) return;
+      race.afterList = null;
+      // After listing the first writer's temp name, a stale writer restores
+      // the same inode. The first writer finishes, leaving the aside as twin.
+      renameSync(target, aside);
+      linkSync(aside, target);
+      unlinkSync(temp);
+    };
+    expect(resolveModelPath(root, model)).toMatchObject({ path: model, kind: "file" });
   });
 
   it.each(["resolve", "read"] as const)("can %s the model after several consecutive CAS publications", (operation) => {

@@ -64,13 +64,19 @@ export function inspectEntry(absolute: string, checkLocation = true): EntryKind 
       if (!checkLocation || relative(absolute, realpathSync.native(absolute)) === "") {
         if (stats.isDirectory()) return "directory";
         if (stats.nlink === 1n) return "file";
-        if (stats.nlink !== 2n) return null;
-        if (hasOnlySwapTwin(absolute, stats)) return "file";
-        // The names may now describe a different phase of a live swap.
-        const current = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
-        if (!current) return "missing";
-        if (!current.isFile() ||
-            (current.ino === stats.ino && current.dev === stats.dev && current.nlink === stats.nlink)) return null;
+        if (stats.nlink !== 2n && stats.nlink !== 3n) return null;
+        const names = checkSwapNames(absolute, stats);
+        if (names === "verified" && stats.nlink === 2n) return "file";
+        // A stale writer can restore the model before its previous publisher
+        // removes the temp link. Retry that overlap or a vanished swap name,
+        // but never accept a three-link snapshot.
+        if (names === "unverified") {
+          // With no evidence from the listing, check if the entry itself advanced.
+          const current = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+          if (!current) return "missing";
+          if (!current.isFile() ||
+              (current.ino === stats.ino && current.dev === stats.dev && current.nlink === stats.nlink)) return null;
+        }
       } else if (process.platform !== "win32" || stats.isDirectory()) return null;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -85,22 +91,31 @@ export function inspectEntry(absolute: string, checkLocation = true): EntryKind 
   }
 }
 
-// CAS publishes via a hard link, then unlinks its temp/aside name. Both names
-// must be verified siblings of this model if we see the short-lived second link.
-function hasOnlySwapTwin(absolute: string, stats: BigIntStats): boolean {
-  if (stats.ino === 0n) return false;
+// Account for every link on the observed inode before treating it as part of
+// a swap. Only the model name and matching scratch names can count.
+function checkSwapNames(absolute: string, stats: BigIntStats): "verified" | "changed" | "unverified" {
+  if (stats.ino === 0n) return "unverified";
   const leaf = basename(absolute);
   const model = parseSwapFileName(leaf)?.original ?? leaf;
-  if (!isModelFilename(model)) return false;
+  if (!isModelFilename(model)) return "unverified";
   const directory = dirname(absolute);
   const modelPath = join(directory, model);
+  let remaining = stats.nlink - 1n;
+  let changed = false;
   for (const name of readdirSync(directory)) {
     const candidate = join(directory, name);
     if (relative(absolute, candidate) === "") continue;
     const owner = parseSwapFileName(name)?.original ?? name;
     if (relative(modelPath, join(directory, owner)) !== "") continue;
     const twin = lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
-    if (twin?.isFile() && twin.nlink === 2n && twin.ino === stats.ino && twin.dev === stats.dev) return true;
+    if (!twin) {
+      // The name was listed but vanished. Another sibling can take its place
+      // without changing the inode or link count of the model itself.
+      changed = true;
+    } else if (twin.isFile() && twin.nlink === stats.nlink && twin.ino === stats.ino && twin.dev === stats.dev) {
+      remaining -= 1n;
+      if (remaining === 0n) return "verified";
+    }
   }
-  return false;
+  return changed ? "changed" : "unverified";
 }
