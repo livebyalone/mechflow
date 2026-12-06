@@ -19,7 +19,7 @@ findings; a missing report or a transport error is not a clean audit. Do not use
 change, review the exact lockfile diff and rerun the audits, the two-platform
 quality gate, the fixed-seed golden, and coverage when the test stack changes.
 
-## 2026-12-06 audited toolchain candidate
+## 2026-12-06 audited toolchain and lint candidate
 
 A fresh Windows x64 checkout used Node 22.23.2 and pnpm 9.15.0, a frozen
 install without lifecycle scripts, and isolated npm configuration for the
@@ -30,8 +30,8 @@ exploitability in this application. The scopes overlap; do not add their counts.
 | Scope                           | Critical | High | Moderate | Low |
 | ------------------------------- | -------: | ---: | -------: | --: |
 | Production                      |        0 |    0 |        0 |   0 |
-| Development                     |        0 |    0 |        2 |   0 |
-| Full (production + development) |        0 |    0 |        2 |   0 |
+| Development                     |        0 |    0 |        0 |   0 |
+| Full (production + development) |        0 |    0 |        0 |   0 |
 
 ### Production locks already refreshed
 
@@ -53,18 +53,27 @@ and uses Vite `6.4.5`. This avoids the advisory specific to Vite `6.4.4`
 ([GHSA-8g5g-mxqh-grgj](https://github.com/advisories/GHSA-8g5g-mxqh-grgj)).
 The React plugin and resolved production dependency tree are unchanged.
 
-The two remaining moderate findings are
-[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) and
-[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), both
-through `typescript-eslint@8.72.0 → @typescript-eslint/typescript-estree@8.72.0
-→ minimatch@10.2.6`. The lint toolchain was not updated. Evaluate that path
-separately; do not assume changing the coverage provider clears it. Do not
-expose dev servers or run these checks with credentials or real model roots.
+### Lint dependency refresh
 
-**Release gate:** no exception has been approved. A clean production audit and
-green tests do not close the development findings. Remediate them or obtain an
-explicitly owner-approved, time-limited disposition before release approval.
-Any exception must name the affected versions, justification, restricted scope,
-accountable owner and expiration. Recheck the exact candidate lock before
-release or immediately if the scope changes. This review does not authorize
-an upgrade, release, or access to real models.
+The first toolchain refresh left two moderate findings in `minimatch@10.2.6`,
+which came from `@typescript-eslint/typescript-estree@8.72.0` and its `^10.2.2`
+range. The root `typescript-eslint` range is now `^8.73.0`. Its locked
+`typescript-estree@8.73.0` accepts `^11.0.1`, and the lock resolves
+`minimatch@11.0.10` without overrides.
+
+- [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249):
+  first patched in `minimatch@11.0.1`.
+- [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4):
+  first patched in `minimatch@11.0.8`.
+
+Neither advisory matched the new lock. The production dependency graph, ESLint
+and TypeScript versions are unchanged. The optional native TypeScript peer is
+not installed. Do not expose dev servers or run the checks with credentials or
+real model roots.
+
+**Release gate:** this audit is a point-in-time result, not release approval.
+Recheck the exact candidate lock and verify the two-platform quality gate before
+release. No exception has been approved. Any future exception must be approved
+by the owner and name the affected versions, justification, restricted scope,
+accountable owner and expiration. This review does not authorize release or
+access to real models.
