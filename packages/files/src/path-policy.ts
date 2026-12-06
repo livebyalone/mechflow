@@ -48,7 +48,10 @@ export function canonicalModelRoot(directory: string): string | null {
 }
 
 export type EntryKind = "directory" | "file" | "missing";
-const INSPECT_BACKOFF_MS = [1, 2, 4, 8];
+// A second writer can advance several publications in the metadata window.
+// Allow up to 63 ms of backoff for already retryable observations, then deny
+// the entry if a fresh inspection still cannot verify it.
+const INSPECT_BACKOFF_MS = [1, 2, 4, 8, 16, 32];
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
 /** Inspect one name under an already checked parent, without following links. */

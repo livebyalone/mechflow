@@ -141,6 +141,35 @@ describe("model directory policy", () => {
     expect(resolveModelPath(root, model)).toMatchObject({ path: model, kind, parentExists: true });
   });
 
+  it.each(["resolve", "read"] as const)("can %s the model after several consecutive CAS publications", (operation) => {
+    const directory = realpathSync.native(root);
+    const model = "stock.yaml";
+    const target = join(directory, model);
+    let scratch = tempPath(target);
+    writeFileSync(scratch, "version 0\n");
+    linkSync(scratch, target);
+
+    let version = 0;
+    race.beforeList = (path) => {
+      if (path !== directory) return;
+      unlinkSync(scratch);
+      renameSync(target, asidePath(target));
+      scratch = tempPath(target);
+      writeFileSync(scratch, `version ${++version}\n`);
+      linkSync(scratch, target);
+      // After the last publisher finishes, the ordinary model is still there.
+      if (version === 6) {
+        unlinkSync(scratch);
+        race.beforeList = null;
+      }
+    };
+
+    if (operation === "resolve") {
+      expect(resolveModelPath(root, model)).toMatchObject({ path: model, kind: "file", parentExists: true });
+    }
+    expect(readModelText(target)).toBe("version 6\n");
+  });
+
   it("does not publish non-ordinary stale staging entries", () => {
     const other = join(sibling, "outside.yaml");
     writeFileSync(other, "unchanged\n");
