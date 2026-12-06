@@ -19,19 +19,19 @@ findings; a missing report or a transport error is not a clean audit. Do not use
 change, review the exact lockfile diff and rerun the audits, the two-platform
 quality gate, the fixed-seed golden, and coverage when the test stack changes.
 
-## 2026-12-06 audited candidate (`d51c2eb`)
+## 2026-12-06 audited toolchain candidate
 
-A fresh Windows x64 checkout used Node 22.23.2 and pnpm 9.15.0, an offline
-frozen install, and isolated npm configuration for the registry audit. The
-lockfile did not change. These are pnpm severity totals, not distinct advisory
-IDs or evidence of exploitability in this application. The scopes overlap; do
-not add their counts.
+A fresh Windows x64 checkout used Node 22.23.2 and pnpm 9.15.0, a frozen
+install without lifecycle scripts, and isolated npm configuration for the
+registry audit. Neither the frozen install nor the audit changed the lockfile.
+These are pnpm severity totals, not distinct advisory IDs or evidence of
+exploitability in this application. The scopes overlap; do not add their counts.
 
 | Scope                           | Critical | High | Moderate | Low |
 | ------------------------------- | -------: | ---: | -------: | --: |
 | Production                      |        0 |    0 |        0 |   0 |
-| Development                     |        3 |    1 |       16 |   1 |
-| Full (production + development) |        3 |    1 |       16 |   1 |
+| Development                     |        0 |    0 |        2 |   0 |
+| Full (production + development) |        0 |    0 |        2 |   0 |
 
 ### Production locks already refreshed
 
@@ -44,21 +44,21 @@ only their resolutions. Neither advisory matched the December 6 audit.
 | [`GHSA-37g9-w4hg-h9qr`](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) | Server WebSocket dependency `ws`: `8.22.0` → `8.23.1`. |
 | [`GHSA-ghv9-86vm-4v8m`](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) | MCP SDK `1.32.1` → `cross-spawn`: `7.0.6` → `7.1.2`.   |
 
-### Development findings still open
+### Development toolchain refresh
 
-The critical and high findings affect Vitest `2.1.9`
-([GHSA-5xrq-8626-4rwp](https://github.com/advisories/GHSA-5xrq-8626-4rwp)),
-its transitive worker pool tinypool `1.1.1`
-([GHSA-5gmw-xhrv-c9v3](https://github.com/advisories/GHSA-5gmw-xhrv-c9v3),
-[GHSA-85c8-ppgw-ccpr](https://github.com/advisories/GHSA-85c8-ppgw-ccpr)),
-and Vite `5.4.21`
-([GHSA-587h-7wmj-h5pm](https://github.com/advisories/GHSA-587h-7wmj-h5pm)).
+The preceding `d51c2eb` lock had three critical and one high development
+findings in Vitest `2.1.9`, tinypool `1.1.1`, and Vite `5.4.21`. The new lock
+aligns Vitest, coverage-v8, and mocker at `4.1.12`, no longer resolves tinypool,
+and uses Vite `6.4.5`. This avoids the advisory specific to Vite `6.4.4`
+([GHSA-8g5g-mxqh-grgj](https://github.com/advisories/GHSA-8g5g-mxqh-grgj)).
+The React plugin and resolved production dependency tree are unchanged.
 
-For a separately approved upgrade, align Vitest, coverage-v8, and mocker;
-check the resolved worker pool and Vite/esbuild together with the React plugin.
-Also re-audit `glob`/`minimatch` through both coverage and lint tooling: removing
-one dependency path does not clear the other. Advisory fix ranges are not proof
-that a particular workspace resolution builds or clears all findings. Do not
+The two remaining moderate findings are
+[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) and
+[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), both
+through `typescript-eslint@8.72.0 → @typescript-eslint/typescript-estree@8.72.0
+→ minimatch@10.2.6`. The lint toolchain was not updated. Evaluate that path
+separately; do not assume changing the coverage provider clears it. Do not
 expose dev servers or run these checks with credentials or real model roots.
 
 **Release gate:** no exception has been approved. A clean production audit and

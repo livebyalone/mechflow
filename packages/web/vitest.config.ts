@@ -22,6 +22,5 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./test/setupAfterEnv.ts'],
     maxWorkers: workerCount(),
-    minWorkers: 1,
   },
 });

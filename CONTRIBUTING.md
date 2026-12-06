@@ -25,9 +25,9 @@ the repository root after the frozen install:
 pnpm -r build
 pnpm -r typecheck
 pnpm -r lint
-pnpm -r --workspace-concurrency=1 run test --minWorkers=1 --maxWorkers=2
+pnpm -r --workspace-concurrency=1 run test --maxWorkers=2
 node Tools/ci-mcp-smoke.mjs
-pnpm exec vitest run Tools/test/ --minWorkers=1 --maxWorkers=2
+pnpm exec vitest run Tools/test/ --maxWorkers=2
 ```
 
 The full suite includes the B13/B18/B19 simulation cases, C01–C04 analysis and
@@ -52,7 +52,7 @@ root. The coverage dev dependency matches the locked Vitest version. This is a
 baseline, not a coverage threshold or a substitute for the test assertions.
 
 ```bash
-pnpm -r --workspace-concurrency=1 run test --minWorkers=1 --maxWorkers=2 --coverage.enabled --coverage.provider=v8 --coverage.all --coverage.include="src/**/*.{ts,tsx}" --coverage.reporter=text-summary --coverage.reporter=json-summary
+pnpm -r --workspace-concurrency=1 run test --maxWorkers=2 --coverage.enabled --coverage.provider=v8 --coverage.include="src/**/*.{ts,tsx}" --coverage.reporter=text-summary --coverage.reporter=json-summary
 ```
 
 Each package writes `coverage/coverage-summary.json` (ignored by Git).
