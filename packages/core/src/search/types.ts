@@ -28,10 +28,24 @@ export interface SearchOptions {
 
 export const DEFAULT_RUNS = 20;
 export const DEFAULT_MAX_EVALUATIONS = 500;
+export const MAX_SEARCH_EVALUATIONS = 100_000;
+/** The most requested engine steps one search may reserve. */
+export const MAX_SEARCH_WORK = 5_000_000;
+
+export interface SearchBudgetReceipt {
+  unit: "batch-equivalent";
+  evaluationLimit: number;
+  evaluationsReserved: number;
+  /** Conservative reservation including later phases, not physical ticks run. */
+  simulationStepsReserved: number;
+}
 
 /** What every analysis returns. */
 export interface SearchResult<Report> {
   findings: Finding[];
   report: Report;
   evaluationsUsed: number;
+  budget?: SearchBudgetReceipt;
+  /** The evaluation budget skipped settings, candidates, or robustness checks. */
+  truncated?: boolean;
 }

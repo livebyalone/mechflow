@@ -1,4 +1,4 @@
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -70,6 +70,18 @@ describe("search tools", () => {
     }
   });
 
+  it("advertises numeric override maps and bounded integer steps in tools/list", async () => {
+    const { tools } = await client.listTools();
+    expect(tools.find((tool) => tool.name === "optimize_player")?.inputSchema).toMatchObject({
+      required: ["path", "objective", "seed", "steps"],
+      properties: {
+        steps: { type: "integer", exclusiveMinimum: 0, maximum: 100_000 },
+        parameters: { type: "object", additionalProperties: { type: "number" } },
+        overrides: { type: "object", additionalProperties: { type: "number" } },
+      },
+    });
+  });
+
   it("sweep_boundaries finds the exploding army", async () => {
     const { body, isError } = await call("sweep_boundaries", {
       path: "boundary.yaml",
@@ -87,7 +99,11 @@ describe("search tools", () => {
       score: expect.any(Number),
       problems: expect.any(Array),
     });
-    expect(body.evaluationsUsed).toBe(7);
+    expect(body).toMatchObject({
+      evaluationsUsed: 7,
+      budget: { unit: "batch-equivalent", evaluationsReserved: 7, simulationStepsReserved: 1_050 },
+      truncated: false,
+    });
   });
 
   it("find_dominant_combinations flags the multiplying pair", async () => {
@@ -146,6 +162,45 @@ describe("search tools", () => {
       label: "focus:jeweller",
       dependsOn: "max(price)",
     });
+  });
+
+  it("reports a failed rollout without an optimiser report", async () => {
+    writeFileSync(path.join(root, "rollout.yaml"), `version: 1
+name: Failed rollout
+properties: []
+subsystems: []
+nodes:
+  - { id: s, kind: source, name: S, rate: 1 }
+  - { id: p, kind: pool, name: P, start: 0 }
+edges:
+  - { id: pay, kind: flow, from: s, to: p, rate: "dice(1, 1 - p)" }
+objectives:
+  - { id: stock, description: Stock, expr: p, measure: final, sense: max }
+`);
+    const { body, isError } = await call("optimize_player", {
+      path: "rollout.yaml", objective: "stock", seed: 1, steps: 1, runs: 1, horizon: 2, rollouts: 1,
+    });
+    expect(isError).toBe(true);
+    expect(body).toEqual({
+      path: "rollout.yaml",
+      errors: [{
+        path: "simulation",
+        message: expect.stringContaining('edge "pay" rate'),
+        failure: {
+          runIndex: 0, seed: 1580013426, step: 2, stepsRun: 1,
+          rollout: { index: 0, seed: expect.any(Number), fire: [] },
+        },
+      }],
+    });
+  });
+
+  it("returns a tool result for legal fields that exceed the batch budget", async () => {
+    const { body, isError } = await call("find_dominant_combinations", {
+      path: "combo.yaml", objective: "wealth", seed: 0, runs: 501, steps: 1000,
+    });
+    expect(isError).toBe(true);
+    expect(body).toMatchObject({ code: "BATCH_WORK_EXCEEDED", errors: [{ path: "options" }] });
+    expect(Object.keys(body).sort()).toEqual(["code", "errors"]);
   });
 
   it("returns option errors as an error result", async () => {

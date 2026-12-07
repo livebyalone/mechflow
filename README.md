@@ -2,9 +2,9 @@
 
 Mechflow is a systems modelling and analysis tool for game designers. You
 describe a game economy or a map of interacting mechanics in a YAML file, and
-mechflow shows it as a live graph. It finds feedback loops, bottlenecks and
-missing interactions, simulates the economy, and searches for the strategies
-and combinations that break your balance.
+mechflow shows it as a live graph. It flags feedback loops, bottlenecks and
+possible missing interactions, simulates the economy, and explores strategies
+and combinations for balance problems.
 
 The economy side is based on Machinations, Joris Dormans' visual language for
 game economies. mechflow's pools, sources, drains, converters, gates and
@@ -13,8 +13,9 @@ subset, Micro-Machinations. See [Acknowledgements](#acknowledgements).
 
 It runs as a local web app, and also as an [MCP](https://modelcontextprotocol.io)
 server, so an AI agent can build and analyse the same models you edit in the
-browser. Both work on plain YAML files in one folder, and changes from either
-side show up in the other within about a second.
+browser. Both work on plain YAML files in a shared model directory. Open tabs
+refresh after file notifications; edits use [version checks](docs/model-files.md#conditional-writes)
+rather than automatically merging drafts.
 
 ![A mechanic map in mechflow: fire, water, ice, electricity and wood linked by property reads and writes, with dashed ghost edges between mechanics that share properties but have no interaction](docs/images/mechanic-map.png)
 
@@ -23,17 +24,17 @@ side show up in the other within about a second.
 - **Two kinds of model in one format.** Economy graphs (pools, sources,
   drains, converters, gates) and mechanic maps (mechanics and entities that
   read and write shared properties) live side by side.
-- **Static analysis.** Feedback loops, bottlenecks, multipliers, infinite
-  loops, coupling between subsystems, an interaction matrix, and _ghost
-  edges_: pairs of mechanics that touch the same properties but have no
-  interaction yet, so you decide whether they should.
+- **Static analysis.** Feedback loops, bottlenecks, multipliers, possible
+  unbounded growth, coupling, an interaction matrix, and _ghost edges_: pairs
+  of mechanics that appear related but have no interaction yet. See how to
+  [read the evidence and its limits](docs/analysis-evidence.md).
 - **Simulation.** Step, play or batch-run an economy with an explicit seed.
   Monte Carlo runs flag inflation, starvation, snowballing, cascading
   failure, high variance and streaks. The semantics are written down in
   [docs/simulation-semantics.md](docs/simulation-semantics.md).
-- **Search and stress tests.** Boundary sweeps, dominant combinations, a
-  subsystem that makes the others obsolete, a greedy player that hunts for
-  exploits, and the size of the viable strategy space. See
+- **Search and stress tests.** Boundary sweeps, dominant combinations,
+  subsystem comparisons, a greedy player, and estimates of the viable
+  strategy space. Results are limited to the tested cases and budgets; see
   [docs/search-design.md](docs/search-design.md).
 - **Agent access.** The MCP server exposes reading, writing, patching,
   analysis, simulation and search as tools. See [docs/mcp.md](docs/mcp.md).
@@ -42,26 +43,29 @@ side show up in the other within about a second.
 
 ## Quick start
 
-You need Node 22 or later and [pnpm](https://pnpm.io) 9.
+You need Node 22 or later and [pnpm](https://pnpm.io) 9. Use the versions
+pinned in [`.nvmrc`](.nvmrc) and [`package.json`](package.json) to reproduce the
+[Windows and Ubuntu CI configuration](CONTRIBUTING.md#before-you-open-a-pull-request).
+From the repository root:
 
 ```bash
-git clone https://github.com/Yalton/mechflow.git
-cd mechflow
-pnpm install
+pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
 pnpm -r build
 node packages/server/dist/bin.js --models models
 ```
 
-Open <http://localhost:3000> and pick a model from `models/examples/`.
+Open <http://127.0.0.1:3000> and pick a model from `models/examples/`.
 
 Server options:
 
-- `--models <dir>` sets the folder of YAML models (default `./models`).
+- `--models <dir>` selects an existing folder of YAML models (default `./models`).
+  See the [model file access policy](docs/model-files.md) shared by HTTP and MCP.
 - `--port <n>` sets the port (default 3000).
 
-The server listens on 127.0.0.1 only and has no authentication, so it is
-meant for your own machine. It serves `packages/web/dist` relative to the
-current directory, so start it from the repository root.
+The server binds to `127.0.0.1` by default and has no authentication. Keep it
+on loopback on the host; the `--host` override exists for configurations like
+the container below. It serves `packages/web/dist` relative to the current
+directory, so start it from the repository root.
 
 ### With Docker
 
@@ -80,13 +84,18 @@ name: Campfire
 properties:
   - id: temperature
     kind: number
+  - id: flammable
+    kind: flag
+subsystems: []
 nodes:
   - id: fire
     kind: mechanic
+    name: Fire
     reads: []
     writes: [temperature]
   - id: wood
     kind: entity
+    name: Wood
     has: [flammable]
 edges:
   - id: fire_to_wood
@@ -96,8 +105,10 @@ edges:
     label: ignites
 ```
 
-The full field reference is in [docs/mcp.md](docs/mcp.md#model-format-quick-reference),
-and `models/examples/` has a model for each analysis.
+See the [model format quick reference](docs/mcp.md#model-format-quick-reference)
+and the models in `models/examples/`. Passing model validation does not prove
+that a model can initialize, complete a run, or is balanced. Use the
+[run result contract](docs/simulation-semantics.md#trace) to read each outcome.
 
 ## Using it with an agent
 

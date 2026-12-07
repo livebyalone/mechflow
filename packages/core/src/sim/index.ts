@@ -1,6 +1,6 @@
 export { simulate, createRun, MAX_STEPS, OVERRIDE_PATH } from "./run.js";
 export type { RunOptions, Run, SimulateResult, CreateRunResult } from "./run.js";
-export { monteCarlo, MAX_RUNS } from "./montecarlo.js";
+export { monteCarlo, MAX_RUNS, MAX_BATCH_WORK } from "./montecarlo.js";
 export type {
   MonteCarloOptions,
   MonteCarloResult,

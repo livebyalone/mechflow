@@ -1,9 +1,9 @@
-import type { ConverterNode, Model, Node } from "../model/types.js";
+import type { Model } from "../model/types.js";
+import { simpleCycles } from "./graph.js";
 import type { Check, Finding } from "./types.js";
+import { analysisMeter } from "./work.js";
 
 interface ConversionEdge {
-  from: string;
-  to: string;
   ratio: number;
   converterId: string;
 }
@@ -15,43 +15,32 @@ interface ConversionEdge {
  * amount). Converters without exactly one input and one output are skipped, as
  * their per-resource ratio is ambiguous.
  */
-function buildConversionGraph(model: Model): {
-  adj: Map<string, ConversionEdge[]>;
-  pools: Map<string, Node>;
-} {
-  const adj = new Map<string, ConversionEdge[]>();
-  const ensure = (id: string): void => {
-    if (!adj.has(id)) adj.set(id, []);
-  };
-  const pools = new Map<string, Node>();
-  for (const node of model.nodes) {
-    if (node.kind === "pool") pools.set(node.id, node);
-  }
-  for (const node of model.nodes) {
-    if (node.kind !== "converter") continue;
-    const conv = node as ConverterNode;
-    if (conv.inputs.length !== 1 || conv.outputs.length !== 1) continue;
+function buildConversionGraph(model: Model): Map<string, Map<string, ConversionEdge>> {
+  const adj = new Map<string, Map<string, ConversionEdge>>();
+  for (const conv of model.nodes) {
+    if (conv.kind !== "converter" || conv.inputs.length !== 1 || conv.outputs.length !== 1) continue;
     const input = conv.inputs[0]!;
     const output = conv.outputs[0]!;
     if (input.amount === 0) continue;
-    ensure(input.resource);
-    ensure(output.resource);
-    adj.get(input.resource)!.push({
-      from: input.resource,
-      to: output.resource,
-      ratio: output.amount / input.amount,
-      converterId: conv.id,
-    });
+    if (!adj.has(input.resource)) adj.set(input.resource, new Map());
+    if (!adj.has(output.resource)) adj.set(output.resource, new Map());
+    const outgoing = adj.get(input.resource)!;
+    const ratio = output.amount / input.amount;
+    // One representative per directed hop; keep the largest nominal ratio.
+    if (ratio > (outgoing.get(output.resource)?.ratio ?? -1)) {
+      outgoing.set(output.resource, { ratio, converterId: conv.id });
+    }
   }
-  return { adj, pools };
+  return adj;
 }
 
 export const infiniteLoopsCheck: Check = {
   id: "infinite-loops",
-  name: "Infinite conversion loops",
-  run(model, index) {
-    const { adj } = buildConversionGraph(model);
-    const cycles = simpleCycles(adj);
+  name: "Potential resource amplification",
+  run(model, index, work = analysisMeter().scope()) {
+    if (!work.take(1 + model.nodes.length)) return [];
+    const adj = buildConversionGraph(model);
+    const cycles = simpleCycles(new Map([...adj].map(([id, hops]) => [id, [...hops.keys()]])), 50, work);
     const findings: Finding[] = [];
     for (const cycle of cycles) {
       let gain = 1;
@@ -60,13 +49,12 @@ export const infiniteLoopsCheck: Check = {
       for (let i = 0; i < cycle.length; i++) {
         const from = cycle[i]!;
         const to = cycle[(i + 1) % cycle.length]!;
-        const edge = (adj.get(from) ?? []).find((e) => e.to === to);
-        if (!edge) continue;
+        const edge = adj.get(from)!.get(to)!;
         gain *= edge.ratio;
         hopRatios.push(edge.ratio);
         converters.add(edge.converterId);
       }
-      if (!isFinite(gain)) continue;
+      if (!Number.isFinite(gain)) { work.truncate(); continue; }
       const caps: string[] = [];
       for (const nodeId of cycle) {
         const pool = index.nodeById.get(nodeId);
@@ -80,30 +68,19 @@ export const infiniteLoopsCheck: Check = {
           caps.push(`converter:${converterId}:maxActivationsPerStep:${conv.maxActivationsPerStep}`);
         }
       }
-      const uncapped = caps.length === 0;
       const nodes = cycle.slice().sort();
       const id = `infinite-loops:${nodes.join(",")}`;
-      let severity: "info" | "warning" | "error" = "info";
-      let title = `Resource conversion loop ${cycle.join(" -> ")} (gain ${round(gain)})`;
-      if (gain > 1) {
-        severity = uncapped ? "error" : "warning";
-        title += uncapped
-          ? " — uncapped, infinite resource generation"
-          : ` — capped by ${caps.join(", ")}`;
-      } else if (gain === 1) {
-        severity = "info";
-        title += " — resource-neutral (may still produce side effects)";
-      } else {
-        severity = "info";
-        title += " — decaying loop";
-      }
       findings.push({
         id,
         check: "infinite-loops",
-        severity,
-        title,
-        detail: `Loop gain is ${round(gain)} (ratios ${hopRatios.map(round).join(" × ")}).` +
-          (uncapped ? " No pool capacity or converter cap limits it." : ` Caps: ${caps.join("; ")}.`),
+        severity: gain > 1 ? "warning" : "info",
+        evidence: "static",
+        title: `Resource conversion loop ${cycle.join(" -> ")} (nominal gain ${round(gain)})` +
+          (gain > 1 ? " — potential amplification" : gain === 1 ? " — nominally neutral" : " — nominally decaying"),
+        detail: `The product of the conversion ratios is ${round(gain)} (${hopRatios.map(round).join(" × ")}). ` +
+          "Actual growth depends on activation (a passive converter needs a trigger), supply, and capacity. " +
+          "This topology does not prove that the loop will run or that stocks are unbounded." +
+          (caps.length ? ` Explicit constraints: ${caps.join("; ")}.` : ""),
         nodes: nodes.slice(),
         edges: [],
         data: { gain: round(gain), resources: nodes.slice(), converters: Array.from(converters).sort(), caps },
@@ -113,35 +90,6 @@ export const infiniteLoopsCheck: Check = {
   },
 };
 
-function simpleCycles(adj: Map<string, ConversionEdge[]>): string[][] {
-  const cycles: string[][] = [];
-  const nodes = Array.from(adj.keys()).sort();
-  for (let i = 0; i < nodes.length; i++) {
-    const start = nodes[i]!;
-    const subgraph = new Set(nodes.slice(i));
-    const stack: string[] = [start];
-    const onStack = new Set([start]);
-    const dfs = (): boolean => {
-      const top = stack[stack.length - 1]!;
-      for (const edge of adj.get(top) ?? []) {
-        if (!subgraph.has(edge.to)) continue;
-        if (edge.to === start) {
-          cycles.push(stack.slice());
-        } else if (!onStack.has(edge.to)) {
-          stack.push(edge.to);
-          onStack.add(edge.to);
-          if (dfs()) return true;
-          stack.pop();
-          onStack.delete(edge.to);
-        }
-      }
-      return false;
-    };
-    dfs();
-  }
-  return cycles;
-}
-
 function round(x: number): number {
-  return Math.round(x * 1000) / 1000;
+  return Math.abs(x) < 1e12 ? Math.round(x * 1000) / 1000 : Number(x.toPrecision(6));
 }

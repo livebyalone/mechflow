@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createEngine } from "../../src/sim/engine.js";
 import { createRng } from "../../src/sim/rng.js";
+import { simulate } from "../../src/sim/run.js";
 import type { EngineOptions, StepInput, StepRecord } from "../../src/sim/types.js";
 import type { Edge, Model, Node } from "../../src/model/types.js";
 
@@ -194,6 +195,37 @@ describe("modifiers", () => {
       [0, 1],
       [0, 2],
     ]);
+  });
+
+  it("sums signed changes exactly before clipping a capped pool", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const m = model(
+      [
+        source("s", 1), pool("tick", 0),
+        pool("open", 0, { activation: "passive" }),
+        pool("capped", 1, { capacity: max, activation: "passive" }),
+      ],
+      [
+        flow("s", "tick"),
+        state("tick", "open", { id: "a", multiplier: `${max}` }),
+        state("tick", "open", { id: "b", multiplier: "2" }),
+        state("tick", "open", { id: "c", polarity: "-", multiplier: `${max}` }),
+        state("tick", "capped", { id: "d", multiplier: `${max}` }),
+      ],
+    );
+    expect(run(m, 1)[0]).toMatchObject({
+      amounts: { tick: 1, open: 2, capped: max }, modified: { open: 2, capped: max - 1 },
+    });
+  });
+
+  it("does not treat an overflowing label modifier as a rate of zero", () => {
+    const m = model(
+      [pool("power", Number.MAX_SAFE_INTEGER), source("s", 1), pool("bank", 0)],
+      [flow("s", "bank"), state("power", "s", { multiplier: "10^300" })],
+    );
+    expect(simulate(m, { seed: 1, steps: 1 })).toMatchObject({
+      ok: true, trace: { steps: [], end: { reason: "error", step: 1, path: "simulation.labelShift.power-s" } },
+    });
   });
 
   it("label modifiers shift a source's rate by the source value", () => {

@@ -1,120 +1,59 @@
-import { readdirSync, statSync } from "node:fs";
-import { recoverStaleModels } from "@mechflow/files";
-import { extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { lstatSync, mkdirSync, renameSync, rmdirSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { modelPathId, resolveRootPath, withVacantModelNameSync, type RootPath } from "@mechflow/files";
 
-/** File extensions treated as mechflow models. */
-export const MODEL_EXTENSIONS = new Set([".yaml", ".yml"]);
-
-/**
- * Resolve a client-supplied model path to an absolute location under
- * `modelsRoot`, rejecting any path that escapes the root (e.g. `../` or an
- * absolute path). Returns `null` when the path is empty or escapes the root,
- * so callers can treat a `null` result as "not allowed".
- */
-export function resolveModelPath(modelsRoot: string, modelPath: string): string | null {
-  const trimmed = (modelPath ?? "").trim();
-  if (!trimmed) return null;
-  // Normalize separators and collapse any traversal before touching the FS.
-  const normalized = normalize(trimmed.replace(/\\/g, "/"));
-  if (normalized === ".." || normalized.startsWith("../") || normalized.startsWith("/")) {
-    return null;
-  }
-  const abs = resolve(modelsRoot, normalized);
-  // Second line of defense: the resolved path must stay inside the root.
-  const rel = relative(modelsRoot, abs);
-  if (rel === "" || rel.startsWith("..") || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    return null;
-  }
-  return abs;
+/** Folder-management routes operate only on visible directory names. */
+export function folderPathId(input: string): string | null {
+  const id = modelPathId(input);
+  return id !== null && id.split("/").every((part) => !part.startsWith(".")) ? id : null;
 }
 
-/** True when `abs` is an existing regular file. */
-export function isRegularFile(abs: string): boolean {
-  try {
-    return statSync(abs).isFile();
-  } catch {
-    return false;
-  }
+export function resolveFolderPath(root: string, input: string): RootPath | null {
+  const id = folderPathId(input);
+  return id !== null ? resolveRootPath(root, id) : null;
 }
 
-/** True when `abs` is an existing directory. */
-export function isDirectory(abs: string): boolean {
-  try {
-    return statSync(abs).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * List every model under `modelsRoot` as a sorted, repo-relative path using
- * forward slashes. Returns an empty array when the root does not exist.
- */
-export function listModels(modelsRoot: string): string[] {
-  const results: string[] = [];
-  if (!isDirectory(modelsRoot)) return results;
-
-  const walk = (dir: string): void => {
-    let entries: string[];
-    try {
-      // A model a crashed writer left moved aside would otherwise vanish.
-      recoverStaleModels(dir);
-      entries = readdirSync(dir);
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const abs = join(dir, entry);
-      let stat;
+/** Publish into a new directory name, never replace an existing empty folder or a staged model. */
+export function renameDirectoryIfVacant(source: string, target: string): boolean {
+  return withVacantModelNameSync(target, () => {
+    if (process.platform === "win32") {
+      // Windows' rename will not replace a directory, even an empty one.
       try {
-        stat = statSync(abs);
-      } catch {
-        continue;
-      }
-      if (stat.isDirectory()) {
-        walk(abs);
-      } else if (stat.isFile() && MODEL_EXTENSIONS.has(extname(abs))) {
-        results.push(relative(modelsRoot, abs).split(sep).join("/"));
+        renameSync(source, target);
+        return true;
+      } catch (error) {
+        if (lstatSync(target, { throwIfNoEntry: false })) return false;
+        throw error;
       }
     }
-  };
-  walk(modelsRoot);
-  return results.sort();
-}
-
-/**
- * List every folder under `modelsRoot` (empty ones too) as a sorted, relative
- * path using forward slashes. Hidden folders (a name starting with ".") and
- * everything under them are left out.
- */
-export function listFolders(modelsRoot: string): string[] {
-  const results: string[] = [];
-  if (!isDirectory(modelsRoot)) return results;
-
-  const walk = (dir: string): void => {
-    let entries: string[];
+    // POSIX rename may replace an empty directory. Reserve the name first;
+    // HTTP folder management is synchronous in the same server process.
+    try { mkdirSync(target); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
     try {
-      entries = readdirSync(dir);
-    } catch {
-      return;
+      renameSync(source, target);
+      return true;
+    } catch (error) {
+      try { rmdirSync(target); } catch { /* populated while reserved; keep its files */ }
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOTEMPTY" || code === "EEXIST") return false;
+      throw error;
     }
-    for (const entry of entries) {
-      if (entry.startsWith(".")) continue;
-      const abs = join(dir, entry);
-      if (!isDirectory(abs)) continue;
-      results.push(relative(modelsRoot, abs).split(sep).join("/"));
-      walk(abs);
-    }
-  };
-  walk(modelsRoot);
-  return results.sort();
+  });
 }
 
-/**
- * True when `folderPath` is a usable new folder path: relative, inside the
- * root, and made of visible names (no segment empty or starting with ".").
- */
-export function isValidFolderPath(folderPath: string): boolean {
-  const segments = (folderPath ?? "").trim().replace(/\\/g, "/").split("/");
-  return segments.length > 0 && segments.every((s) => s.trim() !== "" && !s.startsWith("."));
+/** Static assets are served from a separate, operator-controlled build directory. */
+export function resolveStaticPath(webDist: string, pathname: string): string | null {
+  if (isAbsolute(pathname)) return null;
+  const absolute = resolve(webDist, pathname);
+  const rel = relative(webDist, absolute);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  try {
+    return statSync(absolute).isFile() ? absolute : null;
+  } catch {
+    return null;
+  }
 }

@@ -29,7 +29,7 @@ export function buildInteractionMatrix(model: Model): InteractionMatrix {
     if (!existing) {
       cellSet.set(key, cell);
     } else {
-      existing.edges = [...existing.edges, ...cell.edges];
+      for (const id of cell.edges) existing.edges.push(id);
       if (!existing.intentionalNone && cell.intentionalNone) {
         existing.intentionalNone = cell.intentionalNone;
       }

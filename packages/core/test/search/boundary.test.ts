@@ -65,6 +65,23 @@ describe("boundary sweep", () => {
     expect(report.skipped[0]).toBe("min(training)");
   });
 
+  it("rejects total search work above the cap before any simulation", () => {
+    const model = example("boundary");
+    model.endConditions = [{ id: "done", description: "Done", expr: "1" }];
+    const work = {
+      runs: 200,
+      steps: 2500,
+      fields: [{ path: "nodes.army.start", min: 0, max: 1000 }],
+    };
+    expect(boundarySweep(model, { ...options, ...work })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options", code: "SEARCH_WORK_EXCEEDED" }],
+    });
+    const { evaluationsUsed, report } = sweep(model, { ...work, maxEvaluations: 10 });
+    expect(evaluationsUsed).toBe(10);
+    expect(report.skipped.length).toBeGreaterThan(0);
+  });
+
   it("does not report problems the defaults already have", () => {
     const { findings, report } = sweep(example("boundary"));
     const defaults = new Set(report.settings[0]!.problems);

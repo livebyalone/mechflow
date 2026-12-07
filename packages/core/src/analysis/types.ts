@@ -1,6 +1,8 @@
 import type { Model } from "../model/types.js";
+import type { AnalysisWork } from "./work.js";
 
 export type Severity = "info" | "warning" | "error";
+export type FindingEvidence = "deterministic" | "static" | "dynamic";
 
 export interface Finding {
   /**
@@ -11,6 +13,8 @@ export interface Finding {
   id: string;
   check: string;
   severity: Severity;
+  /** Computed fact, structural inference, or observation from specific runs. */
+  evidence?: FindingEvidence;
   title: string;
   detail: string;
   nodes: string[];
@@ -29,5 +33,5 @@ export interface AnalysisIndex {
 export interface Check {
   id: string;
   name: string;
-  run(model: Model, index: AnalysisIndex): Finding[];
+  run(model: Model, index: AnalysisIndex, work?: AnalysisWork): Finding[];
 }

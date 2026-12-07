@@ -187,7 +187,7 @@ export function FindingsPanel({
                       <span style={findingTitle}>
                         <span data-testid="finding-title">{f.title}</span>
                       </span>
-                      <span style={findingCheck}>{f.check}</span>
+                      <span style={findingCheck}>{f.evidence ? `${f.check} · ${f.evidence}` : f.check}</span>
                       <button
                         type="button"
                         data-testid="dismiss-finding"

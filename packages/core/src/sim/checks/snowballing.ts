@@ -43,7 +43,7 @@ export function snowballingCheck(
         `from ${series[0]} to ${series.at(-1)}.` +
         (through.length > 0
           ? ` Reinforcing loop: ${through.map((f) => f.nodes.join(", ")).join("; ")}.`
-          : " No reinforcing loop was found in the graph; the growth may come from formulas."),
+          : " No reinforcing loop was identified by the bounded graph check; the growth may come from formulas."),
       nodes: [pool, ...loopNodes],
       edges: [],
       data: {

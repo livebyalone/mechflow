@@ -46,6 +46,27 @@ describe("system dominance", () => {
     expect(evaluationsUsed).toBeLessThanOrEqual(12);
   });
 
+  it("refuses a budget that cannot cover all subsystem baselines", () => {
+    expect(compareSystems(example("obsolete"), { ...options, maxEvaluations: 1 })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options.maxEvaluations", code: "EVALUATION_BUDGET_EXCEEDED" }],
+    });
+  });
+
+  it("preflights the combined work when each subsystem search would fit", () => {
+    const model = example("obsolete");
+    model.endConditions = [{ id: "done", description: "Done", expr: "1" }];
+    expect(compareSystems(model, { ...options, runs: 100, steps: 5000 })).toMatchObject({
+      ok: false,
+      errors: [{ path: "options", code: "SEARCH_WORK_EXCEEDED" }],
+    });
+  });
+
+  it("keeps subsystem node IDs in sorted order for a budgeted report", () => {
+    const { report } = compare(example("narrow"));
+    expect(report.subsystems[0]!.nodes).toEqual(["carve", "jeweller", "smith", "weave"]);
+  });
+
   it("needs two subsystems to compare", () => {
     const { findings, report } = compare(example("combo"), { steps: 10 });
     expect(findings).toEqual([]);

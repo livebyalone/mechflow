@@ -1,8 +1,9 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
-import { zipSync, unzipSync } from "fflate";
-import { isStaleSwapFile, parseSwapFileName, readModelText, recoverStaleModel } from "@mechflow/files";
-import { isValidFolderPath, resolveModelPath } from "./paths.js";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { inflateRawSync } from "node:zlib";
+import { zipSync } from "fflate";
+import { canonicalModelRoot, isModelFilename, isStaleSwapFile, modelPathId, parseSwapFileName, recoverStaleModel, resolveRootPath } from "@mechflow/files";
+import { folderPathId, renameDirectoryIfVacant, resolveFolderPath } from "./paths.js";
 
 const MANIFEST = ".mechflow-archive.json";
 export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
@@ -10,21 +11,26 @@ const MAX_CONTENT_BYTES = 100 * 1024 * 1024;
 const MAX_ENTRIES = 5000;
 
 export class ArchiveError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
+  constructor(message: string, readonly status = 400, readonly code?: string) { super(message); }
+}
+
+function contentTooLarge(): ArchiveError {
+  return new ArchiveError("archive content is too large", 413, "ARCHIVE_CONTENT_TOO_LARGE");
 }
 
 type ArchiveKind = "game" | "folder";
 interface Manifest { version: 1; kind: ArchiveKind; name: string }
 
 function validName(name: string): boolean {
-  return name === name.trim() && !name.includes("/") && !name.includes("\\") && !name.includes("\0") &&
-    name !== "." && name !== ".." && isValidFolderPath(name);
+  return name === name.trim() && !name.includes("/") && folderPathId(name) === name;
 }
 
 function safeEntry(name: string): boolean {
-  const path = name.endsWith("/") ? name.slice(0, -1) : name;
-  return path.startsWith("content/") && path !== "content/" && !path.includes("\\") &&
-    path.split("/").every((part) => part !== "" && part !== "." && part !== ".." && !part.includes("\0"));
+  const folder = name.endsWith("/");
+  const path = folder ? name.slice(0, -1) : name;
+  const member = path.slice("content/".length);
+  return path.startsWith("content/") && modelPathId(member) === member &&
+    (folder || isModelFilename(member.split("/").at(-1)!));
 }
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -38,8 +44,16 @@ function crc32(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/** Read the central directory so corrupted content cannot be published. */
-function zipChecksums(data: Uint8Array): Map<string, { crc: number; size: number }> {
+interface ZipEntry {
+  name: string;
+  crc: number;
+  size: number;
+  method: number;
+  compressed: Uint8Array;
+}
+
+/** Validate the central directory and declarations before inflating any entry. */
+function zipEntries(data: Uint8Array): ZipEntry[] {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let end = -1;
   for (let at = data.length - 22; at >= Math.max(0, data.length - 65557); at--) {
@@ -51,30 +65,67 @@ function zipChecksums(data: Uint8Array): Map<string, { crc: number; size: number
     throw new ArchiveError("invalid ZIP archive");
   }
   const count = view.getUint16(end + 10, true);
-  const size = view.getUint32(end + 12, true);
-  let at = view.getUint32(end + 16, true);
-  if (count > MAX_ENTRIES || at + size !== end) throw new ArchiveError("invalid ZIP archive");
-  const checksums = new Map<string, { crc: number; size: number }>();
-  for (let i = 0; i < count; i++) {
+  const centralSize = view.getUint32(end + 12, true);
+  const centralStart = view.getUint32(end + 16, true);
+  if (centralStart + centralSize !== end) throw new ArchiveError("invalid ZIP archive");
+  let at = centralStart;
+  let declaredBytes = 0;
+  const entries: ZipEntry[] = [];
+  const seen = new Set<string>();
+  while (at < end) {
     if (at + 46 > end || view.getUint32(at, true) !== 0x02014b50) throw new ArchiveError("invalid ZIP archive");
     const flags = view.getUint16(at + 8, true);
     const nameLength = view.getUint16(at + 28, true);
     const next = at + 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
     if (next > end || flags & 1) throw new ArchiveError("invalid ZIP archive");
+    if (entries.length === MAX_ENTRIES) {
+      throw new ArchiveError("archive has too many entries", 413, "ARCHIVE_TOO_MANY_ENTRIES");
+    }
     let name: string;
     try { name = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(at + 46, at + 46 + nameLength)); }
     catch { throw new ArchiveError("invalid ZIP archive"); }
-    if (checksums.has(name)) throw new ArchiveError("archive has duplicate entries");
-    const mode = view.getUint32(at + 38, true) >>> 16;
-    if ((mode & 0xf000) === 0xa000) throw new ArchiveError("archive contains a symlink");
-    checksums.set(name, { crc: view.getUint32(at + 16, true), size: view.getUint32(at + 24, true) });
+    if (seen.has(name)) throw new ArchiveError("archive has duplicate entries");
+    seen.add(name);
+    if (name !== MANIFEST && !safeEntry(name)) throw new ArchiveError("archive contains an unsafe path");
+    const type = (view.getUint32(at + 38, true) >>> 16) & 0xf000;
+    if (type !== 0 && type !== 0x8000 && type !== 0x4000) {
+      throw new ArchiveError("archive contains an unsupported file type");
+    }
+    const size = view.getUint32(at + 24, true);
+    declaredBytes += size;
+    if (declaredBytes > MAX_CONTENT_BYTES) throw contentTooLarge();
+
+    const method = view.getUint16(at + 10, true);
+    const local = view.getUint32(at + 42, true);
+    if ((method !== 0 && method !== 8) || local + 30 > centralStart ||
+        view.getUint32(local, true) !== 0x04034b50 || (view.getUint16(local + 6, true) & 1) !== 0 ||
+        view.getUint16(local + 8, true) !== method) {
+      throw new ArchiveError("invalid ZIP archive");
+    }
+    // Use the central compressed length so ordinary data descriptors work too.
+    const offset = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+    const stop = offset + view.getUint32(at + 20, true);
+    if (stop > centralStart) throw new ArchiveError("invalid ZIP archive");
+    entries.push({ name, crc: view.getUint32(at + 16, true), size, method, compressed: data.subarray(offset, stop) });
     at = next;
   }
-  if (at !== end) throw new ArchiveError("invalid ZIP archive");
-  return checksums;
+  if (entries.length !== count) throw new ArchiveError("invalid ZIP archive");
+  return entries;
 }
 
-/** Export a complete real directory, retaining empty folders and file bytes. */
+function inflateEntry(entry: ZipEntry, remaining: number): Uint8Array {
+  if (entry.method === 0) return entry.compressed;
+  try {
+    // The inflater enforces the remaining total independently of entry.size.
+    // Its option must be positive; the caller still checks a zero remainder.
+    return inflateRawSync(entry.compressed, { maxOutputLength: Math.max(1, remaining) });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") throw contentTooLarge();
+    throw new ArchiveError("invalid ZIP archive");
+  }
+}
+
+/** Export a model directory, retaining empty folders and original YAML bytes. */
 export function exportArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint8Array {
   for (let attempt = 0; ; attempt++) {
     try { return buildArchive(modelsRoot, path, kind); }
@@ -86,17 +137,11 @@ export function exportArchive(modelsRoot: string, path: string, kind: ArchiveKin
 }
 
 function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint8Array {
-  if (!isValidFolderPath(path) || (kind === "game" && path.includes("/"))) {
-    throw new ArchiveError("invalid folder path");
-  }
-  const abs = resolveModelPath(modelsRoot, path);
-  if (!abs || !lstatSync(abs, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new ArchiveError("folder not found", 404);
-  }
-  const root = realpathSync(modelsRoot);
-  const rel = relative(root, realpathSync(abs));
-  if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) throw new ArchiveError("invalid folder path");
-  const manifest: Manifest = { version: 1, kind, name: basename(path) };
+  const id = folderPathId(path);
+  if (id === null || (kind === "game" && id.includes("/"))) throw new ArchiveError("invalid folder path");
+  const folder = resolveRootPath(modelsRoot, id);
+  if (folder?.kind !== "directory") throw new ArchiveError("folder not found", 404);
+  const manifest: Manifest = { version: 1, kind, name: id.split("/").at(-1)! };
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
   const entries: Record<string, Uint8Array> = { [MANIFEST]: manifestBytes };
   let bytes = manifestBytes.length;
@@ -107,6 +152,7 @@ function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint
     for (const item of children) {
       const swap = parseSwapFileName(item.name);
       if (swap) {
+        if (!item.isFile() || !isModelFilename(swap.original)) throw new ArchiveError("folder contains an unsupported entry");
         if (listed.has(swap.original)) continue;
         // The model is absent from this snapshot. While a swap is live it is
         // about to come back: retry instead of returning a ZIP without it.
@@ -122,28 +168,28 @@ function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint
       }
       if (++count > MAX_ENTRIES) throw new ArchiveError("folder has too many entries", 413);
       const entry = `${prefix}${item.name}`;
-      if (!safeEntry(entry)) throw new ArchiveError("folder contains an unsupported path");
-      const source = join(dir, item.name);
-      if (item.isDirectory()) {
+      if (!safeEntry(item.isDirectory() ? `${entry}/` : entry)) {
+        throw new ArchiveError("folder contains an unsupported path or file type");
+      }
+      const source = resolveRootPath(modelsRoot, `${id}/${entry.slice("content/".length)}`);
+      if (!source) throw new ArchiveError("folder contains a link or unsupported file");
+      if (source.kind === "directory") {
         entries[`${entry}/`] = new Uint8Array();
-        walk(source, `${entry}/`);
-      } else if (item.isFile()) {
-        if (/\.ya?ml$/i.test(item.name) && readModelText(source) === null) {
-          throw new ArchiveError("model save in progress", 409);
-        }
-        try { entries[entry] = readFileSync(source); }
+        walk(source.absolute, `${entry}/`);
+      } else {
+        if (source.kind === "missing") throw new ArchiveError("model save in progress", 409);
+        if (!isModelFilename(item.name)) throw new ArchiveError("folder contains an unsupported file type");
+        try { entries[entry] = readFileSync(source.absolute); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ArchiveError("model save in progress", 409);
           throw error;
         }
         bytes += entries[entry].byteLength;
         if (bytes > MAX_CONTENT_BYTES) throw new ArchiveError("folder is too large to export", 413);
-      } else {
-        throw new ArchiveError("folder contains a symlink or unsupported file");
       }
     }
   };
-  walk(abs, "content/");
+  walk(folder.absolute, "content/");
   const zip = zipSync(entries);
   if (zip.byteLength > MAX_ARCHIVE_BYTES) throw new ArchiveError("archive is too large", 413);
   return zip;
@@ -151,34 +197,25 @@ function buildArchive(modelsRoot: string, path: string, kind: ArchiveKind): Uint
 
 /** Import into a new game, or place a folder under an existing game. */
 export function importArchive(modelsRoot: string, data: Uint8Array, game?: string): string {
-  if (data.byteLength > MAX_ARCHIVE_BYTES) throw new ArchiveError("archive is too large", 413);
-  const checksums = zipChecksums(data);
-  const seen = new Set<string>();
-  let bytes = 0;
-  let count = 0;
-  let entries: Record<string, Uint8Array>;
-  try {
-    entries = unzipSync(data, { filter: (file) => {
-      if (++count > MAX_ENTRIES || seen.has(file.name)) throw new ArchiveError("archive has too many or duplicate entries");
-      seen.add(file.name);
-      bytes += file.originalSize;
-      if (bytes > MAX_CONTENT_BYTES) throw new ArchiveError("archive is too large", 413);
-      if (file.name !== MANIFEST && !safeEntry(file.name)) throw new ArchiveError("archive contains an unsafe path");
-      return true;
-    } });
-  } catch (error) {
-    if (error instanceof ArchiveError) throw error;
-    throw new ArchiveError("invalid ZIP archive");
+  if (data.byteLength > MAX_ARCHIVE_BYTES) {
+    throw new ArchiveError("archive is too large", 413, "ARCHIVE_UPLOAD_TOO_LARGE");
   }
-  if (Object.keys(entries).length !== checksums.size) throw new ArchiveError("invalid ZIP archive");
-  for (const [name, value] of Object.entries(entries)) {
-    const expected = checksums.get(name);
-    if (!expected || value.length !== expected.size || crc32(value) !== expected.crc) {
+  const planned = zipEntries(data);
+  const entries = new Map<string, Uint8Array>();
+  let remaining = MAX_CONTENT_BYTES;
+  for (const entry of planned) {
+    const value = inflateEntry(entry, remaining);
+    if (value.byteLength > remaining) throw contentTooLarge();
+    remaining -= value.byteLength;
+    if (value.byteLength !== entry.size || crc32(value) !== entry.crc) {
       throw new ArchiveError("archive content is damaged");
     }
+    entries.set(entry.name, value);
   }
+  const manifestBytes = entries.get(MANIFEST);
+  if (!manifestBytes) throw new ArchiveError("archive manifest missing or invalid");
   let manifest: Manifest;
-  try { manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(entries[MANIFEST])) as Manifest; }
+  try { manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes)) as Manifest; }
   catch { throw new ArchiveError("archive manifest missing or invalid"); }
   if (!manifest || manifest.version !== 1 || !["game", "folder"].includes(manifest.kind) ||
     typeof manifest.name !== "string" || !validName(manifest.name)) {
@@ -187,19 +224,18 @@ export function importArchive(modelsRoot: string, data: Uint8Array, game?: strin
   if (manifest.kind === "game" && game !== undefined) throw new ArchiveError("game archives cannot target an existing game");
   if (manifest.kind === "folder" && (!game || !validName(game))) throw new ArchiveError("choose a destination game");
   const destination = manifest.kind === "game" ? manifest.name : `${game}/${manifest.name}`;
-  const target = resolveModelPath(modelsRoot, destination);
-  if (!target) throw new ArchiveError("invalid destination");
-  const parent = dirname(target);
-  if (manifest.kind === "folder" && !lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+  const root = canonicalModelRoot(modelsRoot);
+  if (!root) throw new ArchiveError("model directory not found", 404);
+  if (game !== undefined && resolveFolderPath(root, game)?.kind !== "directory") {
     throw new ArchiveError("destination game not found", 404);
   }
-  if (realpathSync(parent) !== (manifest.kind === "game" ? realpathSync(modelsRoot) : realpathSync(join(modelsRoot, game!)))) {
-    throw new ArchiveError("invalid destination");
-  }
-  if (lstatSync(target, { throwIfNoEntry: false })) throw new ArchiveError("destination already exists", 409);
-  const staged = mkdtempSync(join(modelsRoot, ".archive-import-"));
+  const entry = resolveFolderPath(root, destination);
+  if (!entry?.parentExists) throw new ArchiveError("invalid destination");
+  if (entry.kind !== "missing") throw new ArchiveError("destination already exists", 409);
+  const target = entry.absolute;
+  const staged = mkdtempSync(join(root, ".archive-import-"));
   try {
-    for (const [name, value] of Object.entries(entries)) {
+    for (const [name, value] of entries) {
       if (name === MANIFEST) continue;
       const subpath = name.slice("content/".length).replace(/\/$/, "");
       const abs = join(staged, ...subpath.split("/"));
@@ -209,16 +245,7 @@ export function importArchive(modelsRoot: string, data: Uint8Array, game?: strin
         writeFileSync(abs, value, { flag: "wx" });
       }
     }
-    try { mkdirSync(target); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new ArchiveError("destination already exists", 409);
-      throw error;
-    }
-    try { renameSync(staged, target); }
-    catch (error) {
-      try { rmdirSync(target); } catch { /* another writer used the destination; preserve its files */ }
-      throw error;
-    }
+    if (!renameDirectoryIfVacant(staged, target)) throw new ArchiveError("destination already exists", 409);
   } finally {
     rmSync(staged, { recursive: true, force: true });
   }

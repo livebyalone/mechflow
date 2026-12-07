@@ -10,11 +10,22 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import type { ServerResponse } from "node:http";
+import { request as httpRequest, type ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, PACKAGE } from "../src/index.js";
-import { handlePutModel, restoreStaged, stageModel } from "../src/api.js";
-import { listModels, resolveModelPath } from "../src/paths.js";
+import {
+  handleCreateFolder,
+  handleDeleteModel,
+  handleGetModel,
+  handleListModels,
+  handlePutModel,
+  handleRenameFolder,
+  handleRenameModel,
+  handleReport,
+  restoreStaged,
+  stageModel,
+} from "../src/api.js";
+import { hashYaml, listModelPaths, resolveModelPath } from "@mechflow/files";
 
 const VALID_MODEL = `version: 1
 name: Test Model
@@ -127,6 +138,74 @@ async function request(
   return { status: res.status, body: text, json };
 }
 
+describe("HTTP request body budget", () => {
+  function requestChunks(method: string, path: string, chunks: Buffer[]): Promise<{ status: number; text: string }> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest(base + path, { method }, (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { text += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode!, text }));
+        res.on("error", reject);
+      });
+      req.on("error", reject);
+      for (const chunk of chunks) req.write(chunk);
+      req.end();
+    });
+  }
+
+  it("keeps CRLF and multibyte YAML text across raw body chunks", async () => {
+    const yaml = VALID_MODEL.replace("Test Model", "库存").replace(/\r?\n/g, "\r\n");
+    const bytes = Buffer.from(yaml);
+    const split = bytes.indexOf(Buffer.from("库")) + 1;
+    const file = join(modelsRoot, "chunked.yaml");
+    try {
+      const res = await requestChunks("PUT", "/api/models/chunked.yaml", [bytes.subarray(0, split), bytes.subarray(split)]);
+      expect(res.status).toBe(200);
+      expect(readFileSync(file)).toEqual(bytes);
+    } finally { rmSync(file, { force: true }); }
+  });
+
+  it("keeps a multibyte JSON folder path across raw body chunks", async () => {
+    const path = "chunked-json/库存";
+    const bytes = Buffer.from(JSON.stringify({ path }));
+    const split = bytes.indexOf(Buffer.from("库")) + 1;
+    try {
+      const res = await requestChunks("POST", "/api/folders", [bytes.subarray(0, split), bytes.subarray(split)]);
+      expect(res.status).toBe(201);
+      expect(JSON.parse(res.text)).toMatchObject({ path });
+      expect(existsSync(join(modelsRoot, path))).toBe(true);
+    } finally { rmSync(join(modelsRoot, "chunked-json"), { recursive: true, force: true }); }
+  });
+
+  it("rejects invalid UTF-8 without creating the model", async () => {
+    const raw = Buffer.concat([Buffer.from(VALID_MODEL + "# "), Buffer.from([0xff])]);
+    const res = await fetch(base + "/api/models/invalid-utf8.yaml", { method: "PUT", body: new Uint8Array(raw) });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: "INVALID_UTF8" });
+    expect(existsSync(join(modelsRoot, "invalid-utf8.yaml"))).toBe(false);
+  });
+
+  it("allows exactly 8 MiB of chunked JSON bytes and refuses one more before mutating", async () => {
+    const max = 8 * 1024 * 1024;
+    const payload = Buffer.alloc(max + 1, " ");
+    const postFolder = (path: string, size: number) => {
+      const prefix = payload.write(JSON.stringify({ path, note: "库存" }));
+      return requestChunks("POST", "/api/folders", [payload.subarray(0, prefix), payload.subarray(prefix, size)]);
+    };
+    try {
+      expect((await postFolder("BodyLimit", max)).status).toBe(201);
+      const res = await postFolder("OverLimit", max + 1);
+      expect(res.status).toBe(413);
+      expect(JSON.parse(res.text)).toMatchObject({ code: "REQUEST_BODY_TOO_LARGE" });
+      expect(res.text).not.toContain("OverLimit");
+      expect(existsSync(join(modelsRoot, "OverLimit"))).toBe(false);
+    } finally {
+      for (const dir of ["BodyLimit", "OverLimit"]) rmSync(join(modelsRoot, dir), { recursive: true, force: true });
+    }
+  });
+});
+
 describe("package", () => {
   it("exposes its package name", () => {
     expect(PACKAGE).toBe("@mechflow/server");
@@ -141,12 +220,12 @@ describe("path helpers", () => {
   });
 
   it("resolves a normal relative path inside the root", () => {
-    const abs = resolveModelPath("/root/models", "sub/nested.yaml");
-    expect(abs).toBe(join("/root/models", "sub", "nested.yaml"));
+    const abs = resolveModelPath(modelsRoot, "sub/nested.yaml");
+    expect(abs).toMatchObject({ path: "sub/nested.yaml", kind: "file" });
   });
 
   it("lists models recursively and sorted", () => {
-    expect(listModels(modelsRoot)).toEqual([
+    expect(listModelPaths(modelsRoot).models).toEqual([
       "invalid.yaml",
       "sub/nested.yaml",
       "valid.yaml",
@@ -154,7 +233,7 @@ describe("path helpers", () => {
   });
 
   it("returns an empty list for a missing root", () => {
-    expect(listModels(join(modelsRoot, "does-not-exist"))).toEqual([]);
+    expect(listModelPaths(join(modelsRoot, "does-not-exist"))).toEqual({ models: [], folders: [] });
   });
 });
 
@@ -190,6 +269,19 @@ describe("GET /api/models/<path>", () => {
     expect(status).toBe(200);
     expect((json as { errors: unknown[] }).errors).toHaveLength(1);
     expect((json as { model: null }).model).toBeNull();
+  });
+
+  it("reads legacy stock errors and the exact original YAML without rewriting it", async () => {
+    const path = "/api/models/legacy-stock.yaml";
+    const file = join(modelsRoot, "legacy-stock.yaml");
+    const yaml = ("# keep this comment\n" + VALID_MODEL.replace("start: 1", "start: 0.5"))
+      .replace(/\r?\n/g, "\r\n");
+    writeFileSync(file, yaml);
+    const { status, json } = await request("GET", path);
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ yaml, model: null, errors: [{ path: "nodes.0.start" }] });
+    expect((await request("PUT", path, yaml)).status).toBe(422);
+    expect(readFileSync(file, "utf8")).toBe(yaml);
   });
 
   it("404s a missing model", async () => {
@@ -272,7 +364,7 @@ describe("model management API", () => {
     expect(readFileSync(join(modelsRoot, "renamed.yaml"), "utf8")).toBe(VALID_MODEL);
 
     const staleDelete = await fetch(`${base}/api/models/renamed.yaml`, {
-      method: "DELETE", headers: { "if-match": "stale" },
+      method: "DELETE", headers: { "if-match": "0".repeat(40) },
     });
     expect(staleDelete.status).toBe(409);
     expect(existsSync(join(modelsRoot, "renamed.yaml"))).toBe(true);
@@ -283,15 +375,144 @@ describe("model management API", () => {
     expect(existsSync(join(modelsRoot, "renamed.yaml"))).toBe(false);
   });
 
+  it("requires the source version for move and delete and refuses stale operations", async () => {
+    const url = `${base}/api/models/valid.yaml`;
+    const move = (headers: Record<string, string> = {}) => fetch(`${url}/rename`, {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ path: "not-moved.yaml" }),
+    });
+    const remove = (headers?: Record<string, string>) => fetch(url, { method: "DELETE", headers });
+    const source = join(modelsRoot, "valid.yaml");
+    const before = readFileSync(source);
+    for (const mutate of [move, remove]) {
+      const missing = await mutate();
+      expect(missing.status).toBe(428);
+      expect(await missing.json()).toMatchObject({ code: "VERSION_REQUIRED" });
+      const wildcard = await mutate({ "if-match": "*" });
+      expect(wildcard.status).toBe(400);
+      expect(await wildcard.json()).toMatchObject({ code: "INVALID_VERSION" });
+      const stale = await mutate({ "if-match": "0".repeat(40) });
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: "VERSION_CONFLICT", yaml: before.toString("utf8") });
+    }
+    expect(readFileSync(source)).toEqual(before);
+    expect(existsSync(join(modelsRoot, "not-moved.yaml"))).toBe(false);
+  });
+
   it("rejects rename collisions, traversal, and invalid destinations", async () => {
-    const post = (path: string) => fetch(`${base}/api/models/valid.yaml/rename`, {
-      method: "POST", headers: { "content-type": "application/json" },
+    const url = `${base}/api/models/valid.yaml`;
+    const { hash } = await (await fetch(url)).json() as { hash: string };
+    const target = join(modelsRoot, "sub", "nested.yaml");
+    const before = readFileSync(target);
+    const post = (path: string) => fetch(`${url}/rename`, {
+      method: "POST", headers: { "content-type": "application/json", "if-match": hash },
       body: JSON.stringify({ path }),
     });
-    expect((await post("sub/nested.yaml")).status).toBe(409);
+    const collision = await post("sub/nested.yaml");
+    expect(collision.status).toBe(409);
+    expect(await collision.json()).toMatchObject({ code: "TARGET_EXISTS" });
     expect((await post("../escape.yaml")).status).toBe(400);
     expect((await post("bad.txt")).status).toBe(400);
+    expect(readFileSync(target)).toEqual(before);
     expect(existsSync(join(modelsRoot, "valid.yaml"))).toBe(true);
+  });
+
+  it.each(["create", "move"])("does not %s a folder onto a staged model name", (action) => {
+    const root = mkdtempSync(join(tmpdir(), "mechflow-folder-collision-"));
+    try {
+      const target = join(root, "occupied.yaml");
+      writeFileSync(target, VALID_MODEL);
+      const staged = stageModel(target);
+      const response = captureRes();
+      if (action === "create") handleCreateFolder(root, "occupied.yaml", response.res);
+      else {
+        mkdirSync(join(root, "origin"));
+        handleRenameFolder(root, "origin", "occupied.yaml", response.res);
+        expect(existsSync(join(root, "origin"))).toBe(true);
+      }
+      expect(response.getStatus()).toBe(409);
+      expect(JSON.parse(response.getBody())).toMatchObject({ code: "TARGET_EXISTS" });
+      expect(existsSync(target)).toBe(false);
+      expect(readFileSync(staged)).toEqual(Buffer.from(VALID_MODEL));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not move onto a temporarily staged destination", () => {
+    const source = join(modelsRoot, "move-source.yaml");
+    const destination = join(modelsRoot, "move-destination.yaml");
+    writeFileSync(source, VALID_MODEL);
+    writeFileSync(destination, "destination bytes\n");
+    const staged = stageModel(destination);
+    try {
+      const response = captureRes();
+      const hash = hashYaml(VALID_MODEL);
+      handleRenameModel(modelsRoot, "move-source.yaml", "move-destination.yaml", response.res, hash);
+      expect(response.getStatus()).toBe(409);
+      expect(JSON.parse(response.getBody())).toMatchObject({ code: "TARGET_EXISTS" });
+      expect(readFileSync(source)).toEqual(Buffer.from(VALID_MODEL));
+      expect(readFileSync(staged)).toEqual(Buffer.from("destination bytes\n"));
+      expect(existsSync(destination)).toBe(false);
+    } finally {
+      restoreStaged(destination, staged);
+    }
+  });
+});
+
+describe("model path policy across handlers", () => {
+  it("returns the same nested ID that it accepts for reading", async () => {
+    const folder = join(modelsRoot, "经济 模型");
+    mkdirSync(folder);
+    try {
+      const id = "经济 模型/库存.YML";
+      const url = `/api/models/${id.split("/").map(encodeURIComponent).join("/")}`;
+      expect((await request("PUT", url, VALID_MODEL)).status).toBe(200);
+      expect((await request("GET", "/api/models")).json).toMatchObject({ models: expect.arrayContaining([id]) });
+      expect((await request("GET", url)).json).toMatchObject({ yaml: VALID_MODEL });
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps unapproved entries out of lists, reads, reports and mutations", () => {
+    const folder = join(modelsRoot, "managed-policy");
+    const project = join(folder, "project");
+    const model = join(project, "model.yaml");
+    mkdirSync(project, { recursive: true });
+    try {
+      writeFileSync(model, VALID_MODEL);
+      writeFileSync(join(folder, "notes.txt"), VALID_MODEL);
+      symlinkSync(project, join(folder, "shortcut"), process.platform === "win32" ? "junction" : "dir");
+      const alias = "managed-policy/shortcut/model.yaml";
+      const list = captureRes();
+      handleListModels(modelsRoot, list.res);
+      expect((JSON.parse(list.getBody()) as { models: string[] }).models.filter((id) => id.startsWith("managed-policy/")))
+        .toEqual(["managed-policy/project/model.yaml"]);
+      const get = captureRes();
+      handleGetModel(modelsRoot, alias, get.res);
+      expect(get.getStatus()).toBe(404);
+      expect(JSON.parse(get.getBody())).toEqual({ error: "model not found" });
+      const report = captureRes();
+      handleReport(modelsRoot, alias, report.res);
+      expect(report.getStatus()).toBe(404);
+      const put = captureRes();
+      handlePutModel(modelsRoot, alias, VALID_MODEL.replace("Test Model", "Changed"), put.res);
+      expect(put.getStatus()).toBe(400);
+      const move = captureRes();
+      handleRenameModel(modelsRoot, "managed-policy/project/model.yaml", "managed-policy/shortcut/new.yaml", move.res);
+      expect(move.getStatus()).toBe(400);
+      const del = captureRes();
+      handleDeleteModel(modelsRoot, alias, del.res);
+      expect(del.getStatus()).toBe(404);
+      const notes = captureRes();
+      handleGetModel(modelsRoot, "managed-policy/notes.txt", notes.res);
+      expect(notes.getStatus()).toBe(404);
+      expect(readFileSync(model, "utf8")).toBe(VALID_MODEL);
+      expect(existsSync(join(project, "new.yaml"))).toBe(false);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 });
 
@@ -307,6 +528,27 @@ describe("GET /api/models/<path>/report", () => {
     expect(report.modelName).toBe("Test Model");
     expect(report.generatedFrom).toMatch(/^[0-9a-f]{8}$/);
     expect(report.summary).toMatchObject({ errors: 0, warnings: 0, infos: 0 });
+  });
+
+  it("only returns a version-conditioned report for the requested YAML snapshot", async () => {
+    const path = "/api/models/report-version.yaml";
+    const file = join(modelsRoot, "report-version.yaml");
+    const reportAt = (hash: string) => fetch(`${base}${path}/report`, {
+      headers: { "if-match": `"${hash}"` },
+    });
+    writeFileSync(file, VALID_MODEL);
+    try {
+      const first = await (await fetch(base + path)).json();
+      const report = await reportAt(first.hash);
+      expect(report.status).toBe(200);
+      expect(await report.json()).toMatchObject({ modelName: "Test Model" });
+      writeFileSync(file, VALID_MODEL.replace("Test Model", "New version"));
+      const stale = await reportAt(first.hash);
+      expect(stale.status).toBe(412);
+      expect(await stale.json()).toMatchObject({ code: "REPORT_VERSION_CHANGED" });
+      const latest = await (await fetch(base + path)).json();
+      expect(await (await reportAt(latest.hash)).json()).toMatchObject({ modelName: "New version" });
+    } finally { rmSync(file, { force: true }); }
   });
 
   it("422s an invalid model", async () => {
@@ -356,10 +598,15 @@ describe("POST /api/folders", () => {
 
   it("refuses to create a folder through a symlink that leaves the root", async () => {
     const outside = mkdtempSync(join(tmpdir(), "mechflow-outside-"));
-    symlinkSync(outside, join(modelsRoot, "escape"));
-    expect((await post({ path: "escape/inner" })).status).toBe(400);
-    expect(existsSync(join(outside, "inner"))).toBe(false);
-    rmSync(outside, { recursive: true, force: true });
+    const escape = join(modelsRoot, "escape");
+    try {
+      symlinkSync(outside, escape, process.platform === "win32" ? "junction" : "dir");
+      expect((await post({ path: "escape/inner" })).status).toBe(400);
+      expect(existsSync(join(outside, "inner"))).toBe(false);
+    } finally {
+      rmSync(escape, { force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
 

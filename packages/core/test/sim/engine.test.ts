@@ -65,6 +65,16 @@ describe("competing flows", () => {
     expect(first!.amounts).toEqual({ a: 0, b: 2, c: 3 });
   });
 
+  it("compares exact largest remainders when safe demands have wide products", () => {
+    const m = model(
+      [pool("stock", 134_217_735, { act: "push" }), pool("a", 0), pool("b", 0)],
+      [flow("stock", "a", "67108869"), flow("stock", "b", "67108867")],
+    );
+    // There is exactly one unit less than the total demand, so the larger
+    // demand loses that unit; the exact remainders differ by 2, not a tie.
+    expect(run(m, 1)[0]!.amounts).toEqual({ stock: 0, a: 67_108_868, b: 67_108_867 });
+  });
+
   it("breaks an exact tie with the seeded shuffle, varying by seed", () => {
     const m = model([pool("a", 1), pool("b", 0), pool("c", 0)], [flow("a", "b"), flow("a", "c")]);
     const winners = new Set<string>();
@@ -74,6 +84,17 @@ describe("competing flows", () => {
       winners.add(amounts.b === 1 ? "b" : "c");
     }
     expect(winners).toEqual(new Set(["b", "c"]));
+  });
+
+  it("in all mode an unfillable combined demand is still a shortage", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const m = model(
+      [pool("stock", max, { act: "push", flowMode: "all" }), pool("a", 0), pool("b", 0)],
+      [flow("stock", "a", `${max}`), flow("stock", "b")],
+    );
+    expect(run(m, 1)[0]).toMatchObject({
+      amounts: { stock: max, a: 0, b: 0 }, failed: ["stock"],
+    });
   });
 
   it("never splits all-mode competitors, and the winner varies with the seed", () => {
@@ -133,6 +154,18 @@ describe("step order", () => {
     expect(second!.amounts).toEqual({ a: 0, b: 0, c: 10 });
   });
 
+  it("settles simultaneous withdrawals before adding receipts near the safe limit", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const m = model(
+      [source("a", 2), pool("bank", max), drain("z", 2)],
+      [flow("a", "bank"), flow("bank", "z")],
+    );
+    expect(run(m, 1)[0]).toMatchObject({
+      amounts: { bank: max },
+      moved: { a_bank: 2, bank_z: 2 },
+    });
+  });
+
   it("drives an edge once even when the source pushes and the target pulls", () => {
     const m = model([source("s", 3), pool("p", 0)], [flow("s", "p")]);
     expect(run(m, 2).map((r) => r.amounts.p)).toEqual([3, 6]);
@@ -178,6 +211,15 @@ describe("rates", () => {
   it("moves 1 every third step for a rate of 1/3", () => {
     const m = model([source("s", 1), pool("p", 0)], [flow("s", "p", "1/3")]);
     expect(run(m, 9).map((r) => r.amounts.p)).toEqual([0, 0, 1, 1, 1, 2, 2, 2, 3]);
+  });
+
+  it("does not round an accumulated fractional carry into an unsafe integer", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const m = model(
+      [source("s", 1), pool("one", 0), pool("bank", 0)],
+      [flow("s", "one", "1"), flow("s", "bank", `(1 - one) * 0.75 + one * ${max}`)],
+    );
+    expect(run(m, 2).map((s) => s.amounts.bank)).toEqual([0, max]);
   });
 
   it("evaluates rates on the start-of-step state with self bound to the source", () => {

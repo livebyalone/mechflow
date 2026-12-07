@@ -4,12 +4,15 @@
  * Bad models and options come back as errors, never as exceptions.
  */
 
-import { validateModel } from "../model/schema.js";
-import type { Model, Strategy } from "../model/types.js";
-import { createEngine, type Engine } from "./engine.js";
+import { PoolNodeSchema, validateModel } from "../model/schema.js";
+import type { Model, PoolNode, Strategy } from "../model/types.js";
+import { createEngine, FormulaEvaluationError, type Engine } from "./engine.js";
+import { ResourceOverflowError } from "./quantity.js";
 import { createRng, type Rng } from "./rng.js";
 import type {
+  FailedRunEnd,
   InteractiveSchedule,
+  RunFailure,
   SimError,
   SimState,
   StepInput,
@@ -55,36 +58,72 @@ export interface Run {
 
 export type CreateRunResult = { ok: true; run: Run } | { ok: false; errors: SimError[] };
 
-/** Run `model` until `options.steps` steps or an end condition. */
+/** Run to completion or return the partial trace with `end.reason === "error"`. */
 export function simulate(model: Model, options: RunOptions): SimulateResult {
-  const errors: SimError[] = [];
   if (options.steps === undefined) {
-    errors.push({ path: "options.steps", message: "steps is required" });
+    return { ok: false, errors: [{ path: "options.steps", message: "steps is required" }, ...checkOptions(options)] };
   }
   const created = createRun(model, options);
-  if (!created.ok) errors.push(...created.errors);
-  if (errors.length > 0 || !created.ok) return { ok: false, errors };
+  if (!created.ok) return created;
   while (created.run.step() !== null);
   return { ok: true, trace: created.run.trace };
+}
+
+/** Describe a failed engine step without publishing an incomplete record. */
+export function stepError(error: unknown, step: number): FailedRunEnd {
+  const path = error instanceof FormulaEvaluationError || error instanceof ResourceOverflowError
+    ? error.path
+    : undefined;
+  return {
+    reason: "error",
+    step,
+    message: error instanceof Error ? error.message : String(error),
+    ...(path ? { path } : {}),
+  };
+}
+
+/** Convert a failed run into a batch/search error, preserving replay information. */
+export function failedRunDiagnostic(end: FailedRunEnd, context: Omit<RunFailure, "step">): SimError {
+  const { runIndex, seed, stepsRun, rollout } = context;
+  const trial = rollout
+    ? `, rollout ${rollout.index} (seed ${rollout.seed}, fires: ${rollout.fire.join(", ") || "none"})`
+    : "";
+  return {
+    path: end.path ?? "simulation",
+    message: `Run ${runIndex} (seed ${seed})${trial} failed at step ${end.step} after ${stepsRun} completed steps: ${end.message}`,
+    failure: { ...context, step: end.step },
+  };
 }
 
 /** Prepare a run that advances one step per `step()` call. */
 export function createRun(model: Model, options: RunOptions): CreateRunResult {
   const errors = checkOptions(options);
-  const valid = validateModel(model);
-  if (!valid.ok) {
-    errors.push(...valid.errors.map(({ path, message }) => ({ path, message })));
+  if (errors.length > 0) return { ok: false, errors };
+  try {
+    const valid = validateModel(model);
+    if (!valid.ok) {
+      errors.push(...valid.errors.map(({ path, message }) => ({ path, message })));
+      return { ok: false, errors };
+    }
+    const prepared = prepareModel(valid.model, options);
+    if (!prepared.ok) return { ok: false, errors: [...errors, ...prepared.errors] };
+    const created = createEngine(prepared.model, {
+      ...(options.interactive ? { interactive: options.interactive } : {}),
+      ...(prepared.strategy ? { strategy: prepared.strategy } : {}),
+    });
+    if (!created.ok) errors.push(...created.errors);
+    if (errors.length > 0 || !created.ok) return { ok: false, errors };
+    return { ok: true, run: new SteppedRun(valid.model, created.engine, options) };
+  } catch (error) {
+    // 第 0 步没有可用的 Trace；构造或求值失败通过既有错误通道返回。
+    if (error instanceof FormulaEvaluationError && error.path) {
+      errors.push({ path: error.path, message: error.message });
+    } else {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push({ path: "model", message: `could not initialize simulation: ${detail}` });
+    }
     return { ok: false, errors };
   }
-  const prepared = prepareModel(valid.model, options);
-  if (!prepared.ok) return { ok: false, errors: [...errors, ...prepared.errors] };
-  const created = createEngine(prepared.model, {
-    ...(options.interactive ? { interactive: options.interactive } : {}),
-    ...(prepared.strategy ? { strategy: prepared.strategy } : {}),
-  });
-  if (!created.ok) errors.push(...created.errors);
-  if (errors.length > 0 || !created.ok) return { ok: false, errors };
-  return { ok: true, run: new SteppedRun(valid.model, created.engine, options) };
 }
 
 /**
@@ -134,7 +173,9 @@ export function prepareModel(
   }
 
   const nodes = model.nodes.map((n) => ({ ...n }));
-  for (const [key, value] of Object.entries(options.overrides ?? {}).sort(([a], [b]) =>
+  const overrides = options.overrides ?? {};
+  const overriddenPools = new Set<PoolNode>();
+  for (const [key, value] of Object.entries(overrides).sort(([a], [b]) =>
     a < b ? -1 : a > b ? 1 : 0,
   )) {
     const path = `options.overrides.${key}`;
@@ -153,6 +194,19 @@ export function prepareModel(
       errors.push({ path, message: "an override must be a non-negative number" });
     } else {
       (node as unknown as Record<string, number>)[field!] = value;
+      if (node.kind === "pool") overriddenPools.add(node);
+    }
+  }
+
+  // 复用加载规则，一次检查最终的 start/capacity；不因覆盖的处理顺序拒绝合法组合。
+  for (const pool of overriddenPools) {
+    const checked = PoolNodeSchema.safeParse(pool);
+    if (checked.success) continue;
+    const key = `nodes.${pool.id}`;
+    for (const issue of checked.error.issues) {
+      const field = issue.path[0] === "capacity" || !Object.hasOwn(overrides, `${key}.start`)
+        ? "capacity" : "start";
+      errors.push({ path: `options.overrides.${key}.${field}`, message: issue.message });
     }
   }
 
@@ -229,9 +283,7 @@ class SteppedRun implements Run {
       this.current = next.state;
       record = next.record;
     } catch (error) {
-      // A formula that cannot be evaluated (say, a division the model allows
-      // but the state makes impossible) ends the run with the reason.
-      this.trace.end = { reason: "error", step, message: (error as Error).message };
+      this.trace.end = stepError(error, step);
       return null;
     }
     this.trace.steps.push(record);

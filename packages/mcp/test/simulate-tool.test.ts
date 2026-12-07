@@ -103,6 +103,29 @@ describe("simulate tool", () => {
     expect(a.body).toEqual(b.body);
   });
 
+  it("rejects missing, zero, and non-integer steps as JSON-RPC parameter errors", async () => {
+    for (const [options, code] of [
+      [{}, "MISSING_ARGUMENT"],
+      [{ steps: 0 }, "INVALID_ARGUMENT"],
+      [{ steps: 1.5 }, "INVALID_ARGUMENT"],
+      [{ steps: 100_001 }, "ARGUMENT_OUT_OF_RANGE"],
+      [{ steps: 2 ** 53 }, "INVALID_ARGUMENT"],
+    ] as const) {
+      await expect(call({ path: "economy.yaml", seed: 0, ...options })).rejects.toMatchObject({
+        code: -32602,
+        data: { code, field: "steps" },
+      });
+    }
+  });
+
+  it("accepts zero and negative safe seeds without substituting a default", async () => {
+    for (const seed of [0, -1]) {
+      const { body, isError } = await call({ path: "economy.yaml", seed, steps: 1 });
+      expect(isError).toBe(false);
+      expect(body.seed).toBe(seed);
+    }
+  });
+
   it("returns option errors as data", async () => {
     const { body, isError } = await call({
       path: "economy.yaml",
@@ -114,6 +137,43 @@ describe("simulate tool", () => {
     expect(body.errors).toEqual([
       { path: "options.interactive.treasury", message: '"treasury" is not an interactive node' },
     ]);
+  });
+
+  it("returns a step-0 failure with the model formula path and no trace", async () => {
+    writeFileSync(path.join(root, "register.yaml"), `version: 1
+name: Bad register
+properties: []
+subsystems: []
+nodes: [{ id: r, kind: register, name: R, formula: "dice(1,0)" }]
+edges: []
+`);
+    const { body, isError } = await call({ path: "register.yaml", seed: 42, steps: 1 });
+    expect(isError).toBe(true);
+    expect(body).toEqual({
+      path: "register.yaml",
+      errors: [{ path: "nodes.0.formula", message: 'register "r": dice requires at least 1 side, got 0' }],
+    });
+  });
+
+  it.each(["summary", "full"] as const)("marks a partial %s trace as an error", async (detail) => {
+    writeFileSync(path.join(root, "partial.yaml"), `version: 1
+name: Partial run
+properties: []
+subsystems: []
+nodes:
+  - { id: s, kind: source, name: S, rate: 1 }
+  - { id: p, kind: pool, name: P, start: 0 }
+edges:
+  - { id: pay, kind: flow, from: s, to: p, rate: "dice(1, 1 - p)" }
+`);
+    const { body, isError } = await call({ path: "partial.yaml", seed: 42, steps: 2, detail });
+    expect(isError).toBe(true);
+    expect(body).toMatchObject({
+      seed: 42,
+      stepsRun: 1,
+      end: { reason: "error", step: 2, message: expect.stringContaining('edge "pay" rate') },
+      steps: [{ step: 1 }],
+    });
   });
 
   it("reports a missing file and an invalid model cleanly", async () => {

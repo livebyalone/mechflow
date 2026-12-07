@@ -159,6 +159,31 @@ describe("run controls", () => {
     expect(screen.getByTestId("run-error").textContent).toContain("registers form a cycle");
   });
 
+  it("displays the step-0 formula path instead of starting a run", () => {
+    const broken: Model = {
+      ...model,
+      nodes: [...model.nodes, { id: "r", kind: "register", name: "R", formula: "dice(1,0)" }],
+    };
+    render(<GraphView model={broken} />);
+    fireEvent.click(screen.getByTestId("run-step-once"));
+    expect(screen.getByTestId("run-error").textContent).toContain('nodes.3.formula: register "r": dice');
+    expect(stepLabel()).toBe("Not started");
+  });
+
+  it("marks a failed step and preserves the last successful state", () => {
+    const broken: Model = {
+      ...model,
+      edges: [{ id: "pay", kind: "flow", from: "mint", to: "vault", rate: "dice(1, 6 - vault)" }],
+    };
+    render(<GraphView model={broken} />);
+    fireEvent.click(screen.getByTestId("run-batch"));
+    expect(screen.getByTestId("run-end").textContent).toContain("Failed at step 2 (seed 1)");
+    expect(screen.getByTestId("run-end").getAttribute("role")).toBe("alert");
+    expect(stepLabel()).toBe("Step 1");
+    expect(vaultAmount()).toBe("6");
+    expect((screen.getByTestId("run-step-once") as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("shows how a run ended and stops stepping", () => {
     const ending: Model = {
       ...model,
