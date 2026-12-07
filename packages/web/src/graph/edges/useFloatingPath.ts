@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useStore } from "reactflow";
+import { useStore, useStoreApi, type ReactFlowState } from "reactflow";
 import { CARD_SIZE } from "../../layout/forceLayout.js";
 import { SYMBOL_SIZE } from "../nodes/Symbol.js";
 import { avoidingPath, pointPath, type FloatingPath, type Shape } from "./floating.js";
@@ -9,6 +9,49 @@ import type { Box, Point } from "./labelPlacement.js";
 const CARD_KINDS = new Set(["mechanic", "entity"]);
 
 export type NodeBox = Box & { id: string; type?: string };
+
+type CardSelector = (state: ReactFlowState) => readonly NodeBox[];
+const cardSelectors = new WeakMap<ReturnType<typeof useStoreApi>["getState"], CardSelector>();
+
+// React Flow replaces nodeInternals even for data-only updates. Project each
+// published map once per canvas, retaining its geometry identity until an
+// obstacle has actually changed (including measured size and render order).
+function createCardSelector(): CardSelector {
+  let previous: ReactFlowState["nodeInternals"] | undefined;
+  let cards: NodeBox[] = [];
+  return ({ nodeInternals }) => {
+    if (nodeInternals === previous) return cards;
+    previous = nodeInternals;
+    const next = Array.from(nodeInternals.values(), (node) => {
+      // Measured sizes once rendered; layout card sizes before that (and in jsdom).
+      const fallback = CARD_SIZE[node.type as keyof typeof CARD_SIZE] ?? { width: 56, height: 56 };
+      const at = node.positionAbsolute ?? node.position;
+      return {
+        id: node.id,
+        type: node.type,
+        x: at.x,
+        y: at.y,
+        width: node.width ?? fallback.width,
+        height: node.height ?? fallback.height,
+      };
+    });
+    const unchanged =
+      next.length === cards.length &&
+      next.every((box, i) => {
+        const old = cards[i]!;
+        return (
+          box.id === old.id &&
+          box.type === old.type &&
+          box.x === old.x &&
+          box.y === old.y &&
+          box.width === old.width &&
+          box.height === old.height
+        );
+      });
+    if (!unchanged) cards = next;
+    return cards;
+  };
+}
 
 /**
  * The floating path between two nodes (see floating.ts), plus every node's box
@@ -22,24 +65,14 @@ export function useFloatingPath(
   target: string,
   from: Point,
   to: Point,
-): { path: FloatingPath; cards: NodeBox[] } {
-  const nodeInternals = useStore((s) => s.nodeInternals);
-  const cards: NodeBox[] = useMemo(
-    () => [...nodeInternals.values()].map((n) => {
-      // Measured sizes once rendered; the layout's card sizes before that (and in jsdom).
-      const fallback = CARD_SIZE[n.type as keyof typeof CARD_SIZE] ?? { width: 56, height: 56 };
-      const at = n.positionAbsolute ?? n.position;
-      return {
-        id: n.id,
-        type: n.type,
-        x: at.x,
-        y: at.y,
-        width: n.width ?? fallback.width,
-        height: n.height ?? fallback.height,
-      };
-    }),
-    [nodeInternals],
-  );
+): { path: FloatingPath; cards: readonly NodeBox[] } {
+  const { getState } = useStoreApi();
+  let selectCards = cardSelectors.get(getState);
+  if (!selectCards) {
+    selectCards = createCardSelector();
+    cardSelectors.set(getState, selectCards);
+  }
+  const cards = useStore(selectCards);
   const path = useMemo(() => {
     const shape = (nodeId: string): Shape | undefined => {
       const card = cards.find((c) => c.id === nodeId);

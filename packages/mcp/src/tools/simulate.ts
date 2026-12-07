@@ -1,6 +1,8 @@
 import type { ToolRegistry } from "../tool-registry.js";
 import { z } from "zod";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { MAX_STEPS, simulate, type StepRecord, type Trace } from "@mechflow/core";
+import { engineRevision, EXPERIMENT_VERSION, runExperiment } from "../experiment.js";
 import { argumentInteger, argumentObject, argumentRecord, budgetInteger } from "../argument-schema.js";
 import { handleError, jsonResult, loadModel, ToolError } from "./analysis.js";
 
@@ -87,7 +89,7 @@ export function registerSimulateTool(server: ToolRegistry, modelsRoot: string): 
     "simulate",
     {
       title: "Simulate model",
-      description: `Run a model step by step (docs/simulation-semantics.md) and return what happened. \`path\` is relative to the models root. \`seed\` (any safe integer) makes the run reproducible; \`steps\` is the most steps to run (1 to ${MAX_STEPS}); the run stops earlier if an end condition holds. \`interactive\` schedules interactive nodes by id: "never", "always", a probability from 0 to 1, or a list of step numbers. By default the result is a summary: per-pool and per-register series (initial value then the value after each step), totals over the run, invariant violations, warnings and a per-step summary listing only what happened. \`pools\` limits the series to those pool ids. \`detail: "full"\` returns the complete trace instead, with every edge's flow every step.`,
+      description: `Run a model step by step (docs/simulation-semantics.md) and return what happened. \`path\` is relative to the models root. \`seed\` (any safe integer) makes the run reproducible; \`steps\` is the most steps to run (1 to ${MAX_STEPS}); the run stops earlier if an end condition holds. \`interactive\` schedules interactive nodes by id: "never", "always", a probability from 0 to 1, or a list of step numbers. By default the result is a summary: per-pool and per-register series (initial value then the value after each step), totals over the run, invariant violations, warnings and a per-step summary listing only what happened. \`pools\` limits the series to those pool ids. \`detail: "full"\` returns the complete trace instead, with every edge's flow every step. Set \`formatVersion: 1\` for a read-only experiment receipt instead (default schedules, no \`interactive\`, \`pools\` or \`detail\`).`,
       inputSchema: argumentObject({
         path: z.string().min(1),
         seed: budgetInteger,
@@ -97,9 +99,19 @@ export function registerSimulateTool(server: ToolRegistry, modelsRoot: string): 
         ).optional(),
         pools: z.array(z.string()).optional(),
         detail: z.enum(["summary", "full"]).optional(),
+        formatVersion: z.literal(EXPERIMENT_VERSION).optional(),
       }),
     },
-    async ({ path: rel, seed, steps, interactive, pools, detail }) => {
+    async ({ path: rel, seed, steps, interactive, pools, detail, formatVersion }) => {
+      if (formatVersion === EXPERIMENT_VERSION) {
+        if (interactive !== undefined || pools !== undefined || detail !== undefined) {
+          throw new McpError(ErrorCode.InvalidParams, "Versioned receipts cannot be combined with legacy options", {
+            code: "INVALID_ARGUMENT", field: "formatVersion",
+          });
+        }
+        const envelope = await runExperiment(modelsRoot, rel, { seed, steps }, engineRevision(process.env.MECHFLOW_ENGINE_COMMIT));
+        return { content: [{ type: "text", text: JSON.stringify(envelope) }], isError: envelope.manifest.resultKind !== "completed" };
+      }
       try {
         const { model } = loadModel(modelsRoot, rel);
         if (pools) {

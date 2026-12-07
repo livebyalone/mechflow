@@ -31,6 +31,14 @@ function canvasPositions(): Map<string, Point> {
 const distance = (a: Point, b: Point): number => Math.hypot(a.x - b.x, a.y - b.y);
 
 describe("layout on open", () => {
+  it("uses saved positions when a model arrives on an initially empty canvas", () => {
+    const model = elements();
+    model.nodes.find((n) => n.id === "wood")!.position = { x: 7, y: 9, pinned: true };
+    const { rerender } = render(<GraphView model={null} />);
+    rerender(<GraphView model={model} />);
+    expect(canvasPositions().get("wood")).toEqual({ x: 7, y: 9, pinned: true });
+  });
+
   it("clusters nodes that share properties when the model has no saved positions", () => {
     render(<GraphView model={elements()} />);
     const at = canvasPositions();

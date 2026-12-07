@@ -442,6 +442,24 @@ button.badge:not(.badge-error):not(.badge-warning) { border-color: var(--border)
   flex-shrink: 0;
 }
 
+.model-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.model-diagnostics.alert {
+  display: block;
+  margin: 0;
+  padding-left: 28px;
+  max-height: 9rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .topbar-title {
   display: flex;
   align-items: baseline;

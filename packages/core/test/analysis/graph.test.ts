@@ -6,6 +6,7 @@ import {
   stronglyConnectedComponents,
   subsystemOf,
 } from "../../src/analysis/graph.js";
+import { analysisMeter } from "../../src/analysis/work.js";
 import { loadExample } from "../helpers.js";
 
 describe("buildGraphIndex", () => {
@@ -65,6 +66,57 @@ describe("simpleCycles", () => {
     ]);
     expect(simpleCycles(adj)).toEqual([]);
   });
+
+  it.each([5, 7])("preserves cycle order and self-loops at a cap of %i", (cap) => {
+    const adj = new Map([
+      ["z", ["a", "q"]],
+      ["b", ["y", "z"]],
+      ["y", ["b"]],
+      ["m", ["m", "b"]],
+      ["a", ["z", "missing", "q"]],
+      ["q", ["a", "z"]],
+      ["source", ["m"]],
+    ]);
+    const expected = [
+      ["a", "z"],
+      ["a", "z", "q"],
+      ["a", "q"],
+      ["a", "q", "z"],
+      ["b", "y"],
+      ["m"],
+      ["q", "z"],
+    ];
+    let truncated = false;
+    const work = analysisMeter().scope(() => {
+      truncated = true;
+    });
+    expect(simpleCycles(adj, cap, work)).toEqual(expected.slice(0, cap));
+    expect(truncated).toBe(cap < expected.length);
+  });
+
+  it("marks the search incomplete if work runs out before it can inspect a cycle", () => {
+    const adj = new Map([
+      ["a", ["b"]],
+      ["b", ["a"]],
+    ]);
+    const limit = 3;
+    const meter = analysisMeter(limit);
+    let truncated = false;
+    const work = meter.scope(() => {
+      truncated = true;
+    });
+    expect(simpleCycles(adj, 50, work)).toEqual([]);
+    expect(truncated).toBe(true);
+    expect(meter.used).toBeLessThanOrEqual(limit);
+  });
+
+  it("finds the terminal self-loop of a graph deeper than the call stack", () => {
+    const last = 11_999;
+    const adj = new Map(
+      Array.from({ length: last + 1 }, (_, i) => [`n${i}`, [`n${Math.min(i + 1, last)}`]]),
+    );
+    expect(simpleCycles(adj)).toEqual([[`n${last}`]]);
+  });
 });
 
 describe("stronglyConnectedComponents", () => {
@@ -74,8 +126,17 @@ describe("stronglyConnectedComponents", () => {
       "state",
       "interaction",
     ]);
-    const sccs = stronglyConnectedComponents(adj).filter((c) => c.length > 1);
+    const sccs = stronglyConnectedComponents(adj);
     expect(sccs.length).toBe(1);
     expect(sccs[0]?.length).toBe(5);
+  });
+
+  it("still excludes singleton components even if they have a self-loop", () => {
+    const adj = new Map([
+      ["a", ["b"]],
+      ["b", ["a", "solo"]],
+      ["solo", ["solo"]],
+    ]);
+    expect(stronglyConnectedComponents(adj)).toEqual([["b", "a"]]);
   });
 });

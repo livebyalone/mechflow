@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Model } from "@mechflow/core";
+import { useUiText } from "../i18n.js";
 import { describeWave, firstWave, nextWave, type Wave } from "./mechanicRun.js";
 
 /** Milliseconds between waves while playing. */
@@ -20,6 +21,7 @@ export function MechanicRunControls({
   wave: Wave | null;
   onWave: (wave: Wave | null) => void;
 }): JSX.Element {
+  const text = useUiText();
   const [playing, setPlaying] = useState(false);
   const advance = (current: Wave | null): Wave | null =>
     current === null || current.fired.length === 0 ? firstWave(model) : nextWave(model, current);
@@ -32,22 +34,22 @@ export function MechanicRunControls({
   }, [playing, wave]);
 
   return (
-    <div data-testid="mechanic-run" style={panel} role="group" aria-label="Mechanic run">
+    <div data-testid="mechanic-run" style={panel} role="group" aria-label={text.mechanicRun}>
       <div style={bar}>
         <button type="button" data-testid="wave-step" onClick={() => onWave(advance(wave))} style={button}
-          title="Fire the next wave of mechanics">
-          ⏭ Step
+          title={text.fireWave}>
+          <span aria-hidden>⏭</span> {text.step}
         </button>
         <button type="button" data-testid="wave-play" onClick={() => setPlaying(!playing)}
           style={playing ? activeButton : primaryButton}>
-          {playing ? "⏸ Pause" : "▶ Play"}
+          <span aria-hidden>{playing ? "⏸" : "▶"}</span> {playing ? text.pause : text.play}
         </button>
-        <button type="button" data-testid="wave-reset" style={button} title="Back to the start"
+        <button type="button" data-testid="wave-reset" style={button} title={text.resetWave}
           onClick={() => { setPlaying(false); onWave(null); }}>
-          ↺ Reset
+          <span aria-hidden>↺</span> {text.reset}
         </button>
         <span data-testid="wave-label" style={label}>
-          {wave === null ? "Not started" : describeWave(model, wave)}
+          {wave === null ? text.notStarted : describeWave(model, wave, text)}
         </span>
       </div>
     </div>

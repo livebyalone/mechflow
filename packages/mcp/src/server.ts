@@ -24,6 +24,7 @@ import {
 } from "./patch.js";
 import { argumentObject } from "./argument-schema.js";
 import { registerAnalysisTools } from "./tools/analysis.js";
+import { EXPERIMENT_VERSION, inspectExperimentInput } from "./experiment.js";
 import { registerSimulateTool } from "./tools/simulate.js";
 import { registerSearchTools } from "./tools/search.js";
 
@@ -85,11 +86,15 @@ export function createMcpServer(
     {
       title: "Read model",
       description:
-        "Read the original YAML, its content hash and the validation result, even if invalid. `path` is relative to the models root.",
-      inputSchema: argumentObject({ path: z.string().min(1) }),
+        "Read the original YAML, its content hash and the validation result, even if invalid. `path` is relative to the models root. `formatVersion: 1` instead returns a read-only validation receipt without the YAML or parsed model.",
+      inputSchema: argumentObject({ path: z.string().min(1), formatVersion: z.literal(EXPERIMENT_VERSION).optional() }),
     },
-    async ({ path: rel }) => {
+    async ({ path: rel, formatVersion }) => {
       try {
+        if (formatVersion === EXPERIMENT_VERSION) {
+          const receipt = await inspectExperimentInput(modelsRoot, rel);
+          return jsonResult(receipt, receipt.resultKind !== "completed");
+        }
         const abs = resolveWithin(modelsRoot, rel);
         const yaml = readModelFile(abs);
         const hash = hashYaml(yaml);

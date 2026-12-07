@@ -81,9 +81,9 @@ export function compareAndSwapFileSync(
         // Put it back unless another writer already published a newer file,
         // which would have replaced this one anyway.
         linkIfAbsent(staged, target);
-        return conflict(target);
+      } else if (linkIfAbsent(tmp, target)) {
+        return { ok: true, hash: hashYaml(data) };
       }
-      return publish(tmp, target, data);
     } catch (error) {
       // Never drop the model on an unexpected error: put it back first, or
       // leave it aside for recoverStaleModel if even that fails.
@@ -96,6 +96,9 @@ export function compareAndSwapFileSync(
     } finally {
       if (!keepStaged && existsSync(staged)) unlinkSync(staged);
     }
+    // Read the conflict after removing our own aside link. A previous
+    // publisher may still hold its temp link to the restored model.
+    return conflict(target);
   } catch (error) {
     if (error instanceof ModelBusyError) return conflict(target);
     throw error;
@@ -363,10 +366,6 @@ function retryOnMissing(op: () => void): boolean {
       Atomics.wait(sleeper, 0, 0, delay);
     }
   }
-}
-
-function publish(tmp: string, target: string, data: string): SwapResult {
-  return linkIfAbsent(tmp, target) ? { ok: true, hash: hashYaml(data) } : conflict(target);
 }
 
 /** Hard-link `source` to `target`; false if `target` already exists. */

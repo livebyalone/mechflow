@@ -1,7 +1,10 @@
 import {
+  linkSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +13,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { Server, ServerResponse } from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { asidePath, hashYaml, tempPath } from "@mechflow/files";
 import { createServer, handleGetModel, handlePutModel } from "../src/index.js";
 
 const MODEL_V1 = `version: 1
@@ -334,6 +338,33 @@ function captureJson(): { res: ServerResponse; status: () => number; json: () =>
 }
 
 describe("concurrent writers", () => {
+  it("reads the committed model when a stale writer restores a publication still being cleaned up", () => {
+    const name = "restored.yaml";
+    const target = join(modelsRoot, name);
+    const temp = tempPath(target);
+    const aside = asidePath(target);
+    writeFileSync(temp, MODEL_V2);
+    linkSync(temp, target); // The first writer publishes but hasn't removed its temp name.
+    renameSync(target, aside);
+    linkSync(aside, target); // The stale writer restores the same file, now with three names.
+
+    // Let the first writer finish at the reader's next yield, without relying
+    // on wall-clock timing or mocking the filesystem metadata or response.
+    const wait = vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
+      unlinkSync(temp);
+      return "timed-out";
+    });
+    try {
+      const get = captureJson();
+      handleGetModel(modelsRoot, name, get.res);
+      expect({ status: get.status(), body: get.json() }).toMatchObject({
+        status: 200, body: { yaml: MODEL_V2, hash: hashYaml(MODEL_V2) },
+      });
+    } finally {
+      wait.mockRestore();
+    }
+  });
+
   it("loses no write when the server and another process race on one model", async () => {
     const target = join(modelsRoot, "race.yaml");
     writeFileSync(target, counterModel(0, 0));

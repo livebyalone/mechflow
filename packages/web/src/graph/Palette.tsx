@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useUiText } from "../i18n.js";
 import { NODE_KINDS } from "./nodeFactory.js";
 import { SymbolIcon, type SymbolShape } from "./nodes/Symbol.js";
 
@@ -26,6 +27,7 @@ const SHAPES: Record<string, SymbolShape> = {
  * to render in isolation and test.
  */
 export function Palette({ startCollapsed = false }: { startCollapsed?: boolean }): JSX.Element {
+  const text = useUiText();
   const [collapsed, setCollapsed] = useState(startCollapsed);
   const groups = grouped();
   return (
@@ -36,12 +38,14 @@ export function Palette({ startCollapsed = false }: { startCollapsed?: boolean }
         aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
         style={toggle}
-        title={collapsed ? "Show the node palette" : "Hide the node palette"}
+        title={collapsed ? text.showPalette : text.hidePalette}
+        aria-label={collapsed ? text.addNode : text.hidePalette}
       >
-        {collapsed ? "+ Add node" : "✕"}
+        {collapsed ? `+ ${text.addNode}` : "✕"}
       </button>
       {!collapsed && groups.map((group, index) => (
-        <div key={group.label} style={groupBlock} role="group" aria-label={group.label}>
+        <div key={group.label} style={groupBlock} role="group"
+          aria-label={group.label === "Economy" ? text.paletteEconomy : text.paletteMechanics}>
           {index > 0 && <span style={divider} />}
           {group.kinds.map((kind) => (
             <PaletteItem key={kind.kind} kind={kind} />
@@ -58,6 +62,8 @@ function grouped(): Array<{ label: string; kinds: typeof NODE_KINDS }> {
 }
 
 function PaletteItem({ kind }: { kind: typeof NODE_KINDS[number] }): JSX.Element {
+  const text = useUiText();
+  const label = text.nodeKinds[kind.kind];
   return (
     <div
       draggable
@@ -69,13 +75,13 @@ function PaletteItem({ kind }: { kind: typeof NODE_KINDS[number] }): JSX.Element
       data-testid={`palette-item-${kind.kind}`}
       data-kind={kind.kind}
       style={item}
-      title={`${kind.label}: drag onto the canvas`}
-      aria-label={kind.label}
+      title={text.dragHint(label)}
+      aria-label={label}
     >
       {SHAPES[kind.kind]
         ? <SymbolIcon shape={SHAPES[kind.kind]!} />
-        : <span style={cardIcon}>{kind.label.charAt(0)}</span>}
-      <span style={itemLabel}>{kind.label}</span>
+        : <span style={cardIcon}>{label.charAt(0)}</span>}
+      <span style={itemLabel}>{label}</span>
     </div>
   );
 }

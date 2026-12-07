@@ -47,8 +47,14 @@ export function simpleCycles(
   adj: Map<string, string[]>, maxCount = 50, work: AnalysisWork = analysisMeter().scope(),
 ): string[][] {
   const cycles: string[][] = [];
-  if (!work.take(adj.size)) return cycles;
-  for (const start of [...adj.keys()].sort()) {
+  const componentOf = new Map<string, string[]>();
+  for (const component of cyclicComponents(adj, work)) {
+    for (const node of component) componentOf.set(node, component);
+  }
+  // Keep the global start order and each original successor order, even when
+  // the cycle cap cuts through components with interleaved node ids.
+  for (const start of [...componentOf.keys()].sort()) {
+    const component = componentOf.get(start)!;
     if (!work.take()) break;
     const path = [start];
     const visited = new Set(path);
@@ -63,7 +69,7 @@ export function simpleCycles(
       }
       if (!work.take()) return cycles;
       cursors[level] = cursors[level]! + 1;
-      if (next < start || !adj.has(next)) continue;
+      if (next < start || componentOf.get(next) !== component) continue;
       if (next === start) {
         if (cycles.length >= maxCount) { work.truncate(); return cycles; }
         if (!work.take(path.length)) return cycles;
@@ -78,47 +84,64 @@ export function simpleCycles(
   return cycles;
 }
 
-/**
- * Tarjan's strongly connected components.
- */
+/** Tarjan's non-trivial strongly connected components (size > 1). */
 export function stronglyConnectedComponents(adj: Map<string, string[]>): string[][] {
-  let index = 0;
+  return cyclicComponents(adj).filter((component) => component.length > 1);
+}
+
+/** Iterative Tarjan scan, including singleton components with a self-loop. */
+function cyclicComponents(adj: Map<string, string[]>, work?: AnalysisWork): string[][] {
+  if (work && !work.take(adj.size)) return [];
   const indices = new Map<string, number>();
   const low = new Map<string, number>();
   const onStack = new Set<string>();
   const stack: string[] = [];
+  const frames: { node: string; cursor: number; selfLoop: boolean }[] = [];
   const result: string[][] = [];
 
-  const strongConnect = (v: string): void => {
-    indices.set(v, index);
-    low.set(v, index);
-    index++;
-    stack.push(v);
-    onStack.add(v);
-    for (const w of adj.get(v) ?? []) {
-      if (!indices.has(w)) {
-        strongConnect(w);
-        low.set(v, Math.min(low.get(v)!, low.get(w)!));
-      } else if (onStack.has(w)) {
-        low.set(v, Math.min(low.get(v)!, indices.get(w)!));
-      }
-    }
-    if (low.get(v) === indices.get(v)) {
-      const component: string[] = [];
-      let w: string;
-      do {
-        w = stack.pop()!;
-        onStack.delete(w);
-        component.push(w);
-      } while (w !== v);
-      result.push(component);
-    }
+  const enter = (node: string): void => {
+    const index = indices.size;
+    indices.set(node, index);
+    low.set(node, index);
+    stack.push(node);
+    onStack.add(node);
+    frames.push({ node, cursor: 0, selfLoop: false });
   };
 
-  for (const v of adj.keys()) {
-    if (!indices.has(v)) strongConnect(v);
+  for (const root of adj.keys()) {
+    if (indices.has(root)) continue;
+    enter(root);
+    while (frames.length > 0) {
+      const frame = frames.at(-1)!;
+      const { node } = frame;
+      const next = adj.get(node)?.[frame.cursor];
+      if (next !== undefined) {
+        // A refused charge marks the check incomplete. Never search a
+        // partially computed partition.
+        if (work && !work.take()) return [];
+        frame.cursor++;
+        if (next === node) frame.selfLoop = true;
+        if (!adj.has(next)) continue;
+        if (!indices.has(next)) enter(next);
+        else if (onStack.has(next)) low.set(node, Math.min(low.get(node)!, indices.get(next)!));
+        continue;
+      }
+
+      frames.pop();
+      const parent = frames.at(-1);
+      if (parent) low.set(parent.node, Math.min(low.get(parent.node)!, low.get(node)!));
+      if (low.get(node) !== indices.get(node)) continue;
+      const component: string[] = [];
+      let member: string;
+      do {
+        member = stack.pop()!;
+        onStack.delete(member);
+        component.push(member);
+      } while (member !== node);
+      if (component.length > 1 || frame.selfLoop) result.push(component);
+    }
   }
-  return result.filter((c) => c.length > 1);
+  return result;
 }
 
 /**

@@ -52,4 +52,19 @@ describe("avoidingPath", () => {
     const [a, c] = [box(0, 0), box(400, 0)];
     expect(avoidingPath(a, c, [box(200, 300)]).d).toBe(floatingPath(a, c).d);
   });
+
+  it("leaves a curve at exactly the clearance margin but detours just inside it", () => {
+    const [a, c] = [box(0, 0), box(400, 0)];
+    const path = floatingPath(a, c);
+    const low = Math.max(...path.points.slice(1, -1).map((p) => p.y));
+    const wall = { x: -100, y: low + 6, width: 650, height: 100 };
+    expect(avoidingPath(a, c, [wall])).toEqual(path);
+    expect(avoidingPath(a, c, [{ ...wall, y: wall.y - 0.5 }]).d).not.toBe(path.d);
+  });
+
+  it("keeps the first bow when all detours are equally blocked", () => {
+    const [a, c] = [box(-200, -50), box(100, -50)];
+    const wall = { x: -500, y: -500, width: 1_000, height: 1_000 };
+    expect(avoidingPath(a, c, [wall])).toEqual(floatingPath(a, c));
+  });
 });

@@ -19,10 +19,11 @@ lists no models and is not created by a model write.
   and migration review](model-compatibility.md).
 - Every existing component below the root is checked before use. Links,
   including Windows junctions, are not accepted even if their target is inside
-  the project. Ordinary hard links are excluded too. The writer may briefly
-  have two names for one inode during atomic publication; only a verified
-  model/scratch pair (or two scratch names for the same model) in the same
-  directory is allowed, and scratch names are never presented as model IDs.
+  the project. Ordinary hard links are excluded too. During atomic publication
+  only a verified model/scratch pair (or two scratch names for the same model)
+  in the same directory is allowed. Inspection may retry if a swap name
+  disappears during the check or the model briefly has a third verified name.
+  It still requires a valid snapshot, and scratch names are never model IDs.
 - Moving a folder or exporting a ZIP requires a tree of ordinary directories
   and model files; unsupported members reject the operation rather than
   producing a partial backup. ZIP import likewise accepts model files, folder

@@ -4,6 +4,7 @@ import { analyzeModel, hashModel, parseModelYaml, serializeModelYaml, type Model
 import { App } from "../src/App.js";
 import { useAppStore } from "../src/state/store.js";
 import { useEditorStore } from "../src/state/editor.js";
+import { useRunStore } from "../src/state/run.js";
 
 class ResizeObserverPolyfill {
   observe(): void {}
@@ -194,15 +195,57 @@ describe("model sidebar", () => {
     fireEvent.click(await screen.findByLabelText("existing.yaml"));
     await screen.findByTestId("open-model");
     fireEvent.click(screen.getByTestId("yaml-tab"));
-    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: "not: a model" } });
-    fireEvent.click(screen.getByTestId("save-yaml"));
-    await screen.findByTestId("yaml-errors");
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: serializeModelYaml({
+      ...initial, nodes: [{ id: "p", kind: "pool", name: "Pool", start: 0.5 }],
+    }) } });
+    expect(screen.getByTestId("file-status").textContent).toBe("File loaded");
+    expect((await screen.findByTestId("yaml-errors")).textContent).toContain("nodes.0.start");
+    expect(screen.getByTestId("schema-status").textContent).toBe("Draft schema invalid");
+    expect((screen.getByTestId("save-yaml") as HTMLButtonElement).disabled).toBe(true);
     expect(files.get("existing.yaml")).toBe(before);
     fireEvent.change(screen.getByTestId("yaml-source"),
       { target: { value: serializeModelYaml({ ...initial, name: "Edited" }) } });
     fireEvent.click(screen.getByTestId("save-yaml"));
     await waitFor(() => expect(screen.getByTestId("model-name").textContent).toBe("Edited"));
     expect(screen.getByTestId("graph-empty")).toBeTruthy();
+  });
+
+  it("distinguishes a schema-valid graph from an economy that cannot initialize", async () => {
+    const yaml = serializeModelYaml({
+      ...initial, nodes: [{ id: "r", kind: "register", name: "Register", formula: "dice(1,0)" }],
+    });
+    files.set("existing.yaml", yaml);
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    expect((await screen.findByTestId("schema-status")).textContent).toBe("Model schema valid");
+    expect(screen.getByTestId("simulation-status").textContent).toBe("Default simulation cannot initialize");
+    expect(screen.getByTestId("simulation-diagnostics").textContent).toContain("nodes.0.formula");
+    expect(files.get("existing.yaml")).toBe(yaml);
+  });
+
+  it("switches core labels without changing the active trace, path or draft", async () => {
+    const yaml = serializeModelYaml({ ...initial, nodes: [{ id: "p", kind: "pool", name: "Pool", start: 3 }] });
+    files.set("existing.yaml", yaml);
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("existing.yaml"));
+    fireEvent.click(await screen.findByRole("button", { name: "Step" }));
+    const trace = useRunStore.getState().run?.trace;
+    expect(trace?.steps).toHaveLength(1);
+    fireEvent.change(screen.getByLabelText("Language"), { target: { value: "zh-CN" } });
+    expect(screen.getByRole("group", { name: "模拟运行" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "单步" })).toBeTruthy();
+    expect(screen.getByTestId("file-status").textContent).toBe("文件已加载");
+    expect(screen.getByTestId("model-path").textContent).toBe("existing.yaml");
+    expect(useRunStore.getState().run?.trace).toBe(trace);
+    fireEvent.click(screen.getByTestId("yaml-tab"));
+    const draft = yaml.replace("start: 3", "start: 0.5");
+    fireEvent.change(screen.getByTestId("yaml-source"), { target: { value: draft } });
+    expect((await screen.findByTestId("yaml-errors")).textContent).toContain("nodes.0.start");
+    fireEvent.change(screen.getByLabelText("语言"), { target: { value: "en" } });
+    expect(screen.getByTestId("schema-status").textContent).toBe("Draft schema invalid");
+    expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
+    expect(files.get("existing.yaml")).toBe(yaml);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
   it("keeps YAML edits made during save and can save the new draft again", async () => {
@@ -431,6 +474,7 @@ describe("model sidebar", () => {
     expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
     fireEvent.click(screen.getByTestId("save-yaml"));
     await screen.findByTestId("yaml-conflict");
+    expect(screen.getByTestId("schema-status").textContent).toBe("Draft schema valid");
     expect((screen.getByTestId("yaml-source") as HTMLTextAreaElement).value).toBe(draft);
     expect(files.get("existing.yaml")).toContain("Remote change");
     expect(screen.queryByRole("button", { name: "Overwrite" })).toBeNull();

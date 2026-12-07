@@ -3,12 +3,20 @@ import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-/** Run a callback once after staging, when the swap starts its comparison. */
-const hooks = vi.hoisted(() => ({ beforeAsideRead: null as null | (() => void) }));
+const hooks = vi.hoisted(() => ({
+  beforeAsideRead: null as null | (() => void),
+  afterLink: null as null | (() => void),
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
+    linkSync: ((source, destination) => {
+      actual.linkSync(source, destination);
+      const hook = hooks.afterLink;
+      hooks.afterLink = null;
+      hook?.();
+    }) as typeof actual.linkSync,
     readFileSync: ((path, options) => {
       if (hooks.beforeAsideRead && typeof path === "string" && basename(path).includes(".aside-")) {
         const hook = hooks.beforeAsideRead;
@@ -42,6 +50,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "mechflow-files-"));
   target = join(dir, "model.yaml");
   hooks.beforeAsideRead = null;
+  hooks.afterLink = null;
 });
 
 afterEach(() => {
@@ -161,6 +170,21 @@ describe("compareAndSwapFileSync", () => {
     expect(inner).toMatchObject({ ok: false });
     expect(outer.ok).toBe(true);
     expect(readFileSync(target, "utf8")).toBe("first");
+    expectNoLeftovers();
+  });
+
+  it("reports the current model when a stale writer stages a just-published version", () => {
+    writeFileSync(target, "base");
+    const expected = hashYaml("base");
+    let stale: ReturnType<typeof compareAndSwapFileSync> | undefined;
+    // The winner's temp link is still present when the losing writer restores
+    // the model. Cleanup of the loser's aside must precede its conflict read.
+    hooks.afterLink = () => { stale = compareAndSwapFileSync(target, "stale draft", expected); };
+    const winner = compareAndSwapFileSync(target, "committed", expected);
+
+    expect(winner.ok).toBe(true);
+    expect(stale).toEqual({ ok: false, hash: hashYaml("committed"), current: "committed" });
+    expect(readModelText(target)).toBe("committed");
     expectNoLeftovers();
   });
 
